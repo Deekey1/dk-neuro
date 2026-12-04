@@ -320,10 +320,10 @@ export class ModelBrowserModal {
     tb.innerHTML = `
       <div class="mb-tabs">
         <button class="mb-tab ${this.tab === 'catalog' ? 'active' : ''}" data-mb-tab="catalog">
-          Проверенные <span class="mb-tab-cnt">${catalogCount}</span>
+          Каталог <span class="mb-tab-cnt">${catalogCount}</span>
         </button>
         <button class="mb-tab ${this.tab === 'installed' ? 'active' : ''}" data-mb-tab="installed">
-          Установленные <span class="mb-tab-cnt">${installedCount}</span>
+          Скачанные <span class="mb-tab-cnt">${installedCount}</span>
         </button>
         <button class="mb-tab ${this.tab === 'hf' ? 'active' : ''}" data-mb-tab="hf">
           Hugging Face
@@ -532,61 +532,112 @@ export class ModelBrowserModal {
 
     const models = this.getFilteredCatalogModels();
     if (models.length === 0) {
-      pane.innerHTML = `<div class="mb-empty">Ничего не найдено.</div>`;
+      pane.innerHTML = `<div class="mb-empty">${this.tab === 'installed' ? 'Нет скачанных моделей.' : 'Ничего не найдено.'}</div>`;
       return;
     }
     if (!models.some((m) => m.id === this.selectedModelId)) {
       this.selectedModelId = models[0].id;
     }
 
-    pane.innerHTML = models
-      .map((m) => {
-        const isSel = m.id === this.selectedModelId;
-        const dl = m.download;
-        const isDl = dl && ['queued', 'downloading', 'verifying'].includes(dl.status);
-        const pStr = m.params_total_b
-          ? m.params_active_b && m.params_active_b < m.params_total_b
-            ? `${m.params_total_b}B/${m.params_active_b}B`
-            : `${m.params_total_b}B`
-          : '';
-        const srcTag = m.source === 'hf' ? 'HF' : m.source === 'github' ? 'GitHub' : 'Local';
-        const metaLine = [
-          pStr,
-          m.layers ? `${m.layers}L` : '',
-          m.arch_family,
-          m.n_experts ? `${m.n_experts}E` : '',
-          srcTag,
-        ]
-          .filter(Boolean)
-          .join(' · ');
+    const renderRow = (m: LibraryModelEntry, showQuickLoad = false): string => {
+      const isSel = m.id === this.selectedModelId;
+      const dl = m.download;
+      const isDl = dl && ['queued', 'downloading', 'verifying'].includes(dl.status);
+      const pStr = m.params_total_b
+        ? m.params_active_b && m.params_active_b < m.params_total_b
+          ? `${m.params_total_b}B/${m.params_active_b}B`
+          : `${m.params_total_b}B`
+        : '';
+      const srcTag = m.source === 'hf' ? 'HF' : m.source === 'github' ? 'GitHub' : 'Local';
+      const archCls = m.arch_family.toLowerCase().includes('loop')
+        ? 'c-loop'
+        : m.arch_family.toLowerCase().includes('moe')
+          ? 'c-moe'
+          : ['Reasoning', 'Code'].includes(m.arch_family)
+            ? 'c-reason'
+            : 'c-dense';
+      const srcCls = m.source === 'hf' ? 'c-hf' : m.source === 'github' ? 'c-gh' : 'c-loc';
+      const fitCls = `fit-${m.fit.level}`;
+      const metaParts = [
+        pStr ? `<span class="c-param">${this.esc(pStr)}</span>` : '',
+        m.layers ? `<span class="c-layer">${m.layers}L</span>` : '',
+        `<span class="${archCls}">${this.esc(m.arch_family)}${m.n_experts ? ` ${m.n_experts}E` : ''}</span>`,
+        `<span class="${srcCls}">${srcTag}</span>`,
+      ]
+        .filter(Boolean)
+        .join(' <span class="mb-sep">·</span> ');
 
-        const stateHtml = m.active
-          ? `<span class="mb-row-state is-active"><i class="mb-dot-on"></i>Активна</span>`
-          : isDl && dl
-            ? `<span class="mb-row-state is-dl">${dl.pct}%</span>`
-            : m.installed
-              ? `<span class="mb-row-state is-ready">На диске</span>`
-              : `<span class="mb-row-state">${m.disk_gb ? `${m.disk_gb.toFixed(1)} ГБ` : '—'}</span>`;
+      const diskLabel = `${(m.disk_used_gb || m.disk_gb || 0).toFixed(1)} ГБ`;
+      const stateHtml = m.active
+        ? `<span class="mb-row-state is-active"><i class="mb-dot-on"></i>Активна</span>`
+        : isDl && dl
+          ? `<span class="mb-row-state is-dl">${dl.pct}%</span>`
+          : m.installed
+            ? showQuickLoad
+              ? `<span class="mb-row-state is-ready"><i class="mb-dot-dl"></i>${diskLabel}</span><button class="mb-quick-load" data-quick-load="${this.esc(m.id)}" data-quick-name="${this.esc(m.name)}" ${this.switchingId ? 'disabled' : ''}>${this.switchingId === m.id ? '...' : 'Запуск'}</button>`
+              : `<span class="mb-row-state is-ready"><i class="mb-dot-dl"></i>Скачана · ${diskLabel}</span>`
+            : `<span class="mb-row-state">${m.disk_gb ? `${m.disk_gb.toFixed(1)} ГБ` : '—'}</span>`;
 
-        return `
-          <div class="mb-row ${isSel ? 'selected' : ''}" data-model-id="${this.esc(m.id)}">
-            <div class="mb-row-line1">
-              <span class="mb-row-name">${this.esc(m.name)}</span>
-              ${stateHtml}
-            </div>
-            <div class="mb-row-line2">
-              <span>${this.esc(metaLine)}</span>
-              ${m.est_tok_s_m4 ? `<span class="mb-row-spd">~${m.est_tok_s_m4} t/s</span>` : ''}
-            </div>
-            ${
-              isDl && dl
-                ? `<div class="mb-row-progress"><div class="mb-row-progress-fill" style="width:${dl.pct}%;"></div></div>`
-                : ''
-            }
+      return `
+        <div class="mb-row ${isSel ? 'selected' : ''} ${m.active ? 'is-active-model' : m.installed ? 'is-downloaded-model' : ''}" data-model-id="${this.esc(m.id)}">
+          <div class="mb-row-line1">
+            <span class="mb-row-name">${this.esc(m.name)}</span>
+            <span class="mb-row-state-wrap">${stateHtml}</span>
           </div>
-        `;
-      })
-      .join('');
+          <div class="mb-row-line2">
+            <span>${metaParts}</span>
+            <span class="mb-row-spd"><i class="mb-fit-dot ${fitCls}" title="${this.esc(m.fit.label)}"></i>${m.est_tok_s_m4 ? `~${m.est_tok_s_m4} t/s` : ''}</span>
+          </div>
+          ${
+            isDl && dl
+              ? `<div class="mb-row-progress"><div class="mb-row-progress-fill" style="width:${dl.pct}%;"></div></div>`
+              : ''
+          }
+        </div>
+      `;
+    };
+
+    if (this.tab === 'installed') {
+      const sortedInst = [...models].sort((a, b) => Number(b.active) - Number(a.active));
+      const totalUsedGb = sortedInst.reduce((s, m) => s + (m.disk_used_gb || m.disk_gb || 0), 0);
+      pane.innerHTML = `
+        <div class="mb-list-group-head">
+          <span>СКАЧАННЫЕ НА ДИСКЕ (${sortedInst.length})</span>
+          <span>${totalUsedGb.toFixed(1)} ГБ</span>
+        </div>
+        ${sortedInst.map((m) => renderRow(m, true)).join('')}
+      `;
+    } else {
+      const downloaded = models
+        .filter((m) => m.installed)
+        .sort((a, b) => Number(b.active) - Number(a.active));
+      const remoteOnly = models.filter((m) => !m.installed);
+      const dlTotalGb = downloaded.reduce((s, m) => s + (m.disk_used_gb || m.disk_gb || 0), 0);
+      pane.innerHTML = `
+        ${
+          downloaded.length > 0
+            ? `
+              <div class="mb-list-group-head">
+                <span>СКАЧАННЫЕ (${downloaded.length})</span>
+                <span>${dlTotalGb.toFixed(1)} ГБ</span>
+              </div>
+              ${downloaded.map((m) => renderRow(m, false)).join('')}
+            `
+            : ''
+        }
+        ${
+          remoteOnly.length > 0
+            ? `
+              <div class="mb-list-group-head">
+                <span>ДОСТУПНЫЕ ДЛЯ ЗАГРУЗКИ (${remoteOnly.length})</span>
+                <span>HF / GitHub</span>
+              </div>
+              ${remoteOnly.map((m) => renderRow(m, false)).join('')}
+            `
+            : ''
+        }
+      `;
+    }
 
     pane.querySelectorAll<HTMLElement>('[data-model-id]').forEach((el) => {
       el.addEventListener('click', () => {
@@ -594,6 +645,29 @@ export class ModelBrowserModal {
         this.actionFeedback = '';
         this.renderListPane();
         this.renderDetailPane();
+      });
+    });
+
+    pane.querySelectorAll<HTMLButtonElement>('[data-quick-load]').forEach((btn) => {
+      btn.addEventListener('click', async (e) => {
+        e.stopPropagation();
+        const mid = btn.dataset.quickLoad || '';
+        const nm = btn.dataset.quickName || mid;
+        if (!mid || this.switchingId) return;
+        this.switchingId = mid;
+        this.renderListPane();
+        this.renderDetailPane();
+        try {
+          await this.callbacks.onSelectModelToLoad(mid, nm);
+          await this.refreshLibrary(false);
+          this.close();
+        } finally {
+          this.switchingId = null;
+          if (this.isOpen) {
+            this.renderListPane();
+            this.renderDetailPane();
+          }
+        }
       });
     });
   }
@@ -697,14 +771,14 @@ export class ModelBrowserModal {
 
       <div class="mb-section-label">ХАРАКТЕРИСТИКИ</div>
       <div class="mb-kv-grid">
-        <div class="mb-kv"><span>Параметры</span><strong>${this.esc(paramsStr)}</strong></div>
-        <div class="mb-kv"><span>Слои</span><strong>${this.esc(layersStr)}</strong></div>
-        <div class="mb-kv"><span>Внимание</span><strong>${this.esc(gqaStr)}</strong></div>
-        <div class="mb-kv"><span>FFN / Эксперты</span><strong>${this.esc(expStr)}</strong></div>
-        <div class="mb-kv"><span>Размерность</span><strong>d=${m.d_model || '—'} · ff=${m.d_ff || '—'}</strong></div>
-        <div class="mb-kv"><span>Контекст / Словарь</span><strong>${this.fmtCtx(m.context_len)} · V=${this.fmtNum(m.vocab_size)}</strong></div>
-        <div class="mb-kv"><span>Формат / Диск</span><strong>${this.esc(m.format || 'Safetensors')} · ${m.disk_gb.toFixed(2)} ГБ</strong></div>
-        <div class="mb-kv"><span>Память / GPU</span><strong>~${(m.ram_gb || m.disk_gb * 1.12).toFixed(1)} ГБ RAM · ${this.esc(m.fit.label)}</strong></div>
+        <div class="mb-kv"><span>Параметры</span><strong class="c-param">${this.esc(paramsStr)}</strong></div>
+        <div class="mb-kv"><span>Слои</span><strong class="c-layer">${this.esc(layersStr)}</strong></div>
+        <div class="mb-kv"><span>Внимание</span><strong class="c-attn">${this.esc(gqaStr)}</strong></div>
+        <div class="mb-kv"><span>FFN / Эксперты</span><strong class="${m.n_experts ? 'c-moe' : 'c-dense'}">${this.esc(expStr)}</strong></div>
+        <div class="mb-kv"><span>Размерность</span><strong class="c-dim">d=${m.d_model || '—'} · ff=${m.d_ff || '—'}</strong></div>
+        <div class="mb-kv"><span>Контекст / Словарь</span><strong class="c-ctx">${this.fmtCtx(m.context_len)} · V=${this.fmtNum(m.vocab_size)}</strong></div>
+        <div class="mb-kv"><span>Формат / Диск</span><strong class="c-disk">${this.esc(m.format || 'Safetensors')} · ${m.disk_gb.toFixed(2)} ГБ</strong></div>
+        <div class="mb-kv"><span>Память / GPU</span><strong class="fit-${m.fit.level}">~${(m.ram_gb || m.disk_gb * 1.12).toFixed(1)} ГБ RAM · ${this.esc(m.fit.label)}</strong></div>
       </div>
 
       <div class="mb-section-label">ВИЗУАЛИЗАЦИЯ 3D</div>
@@ -855,14 +929,14 @@ export class ModelBrowserModal {
           ? `
             <div class="mb-section-label">CONFIG.JSON</div>
             <div class="mb-kv-grid">
-              <div class="mb-kv"><span>Архитектура</span><strong>${this.esc(r.arch_family || r.model_type || '—')}</strong></div>
-              <div class="mb-kv"><span>Параметры</span><strong>${r.params_total_b ? `~${r.params_total_b}B` : '—'}</strong></div>
-              <div class="mb-kv"><span>Слои</span><strong>${r.layers || '—'}</strong></div>
-              <div class="mb-kv"><span>Внимание</span><strong>${r.n_heads ? `${r.n_heads}Q / ${r.n_kv_heads || r.n_heads}KV` : '—'}</strong></div>
-              <div class="mb-kv"><span>d_model / d_ff</span><strong>${r.d_model || '—'} / ${r.d_ff || '—'}</strong></div>
-              <div class="mb-kv"><span>Эксперты</span><strong>${r.n_experts ? `${r.n_experts}E Top-${r.top_k_experts}` : 'Dense'}</strong></div>
-              <div class="mb-kv"><span>Контекст</span><strong>${this.fmtCtx(r.context_len)}</strong></div>
-              <div class="mb-kv"><span>Диск / RAM</span><strong>${(r.disk_gb || 0).toFixed(2)} ГБ / ~${(r.ram_gb || 0).toFixed(1)} ГБ</strong></div>
+              <div class="mb-kv"><span>Архитектура</span><strong class="${(r.arch_family || '').toLowerCase().includes('moe') ? 'c-moe' : 'c-dense'}">${this.esc(r.arch_family || r.model_type || '—')}</strong></div>
+              <div class="mb-kv"><span>Параметры</span><strong class="c-param">${r.params_total_b ? `~${r.params_total_b}B` : '—'}</strong></div>
+              <div class="mb-kv"><span>Слои</span><strong class="c-layer">${r.layers || '—'}</strong></div>
+              <div class="mb-kv"><span>Внимание</span><strong class="c-attn">${r.n_heads ? `${r.n_heads}Q / ${r.n_kv_heads || r.n_heads}KV` : '—'}</strong></div>
+              <div class="mb-kv"><span>d_model / d_ff</span><strong class="c-dim">${r.d_model || '—'} / ${r.d_ff || '—'}</strong></div>
+              <div class="mb-kv"><span>Эксперты</span><strong class="${r.n_experts ? 'c-moe' : 'c-dense'}">${r.n_experts ? `${r.n_experts}E Top-${r.top_k_experts}` : 'Dense'}</strong></div>
+              <div class="mb-kv"><span>Контекст</span><strong class="c-ctx">${this.fmtCtx(r.context_len)}</strong></div>
+              <div class="mb-kv"><span>Диск / RAM</span><strong class="fit-${r.fit?.level || 'optimal'}">${(r.disk_gb || 0).toFixed(2)} ГБ / ~${(r.ram_gb || 0).toFixed(1)} ГБ</strong></div>
             </div>
           `
           : ''
