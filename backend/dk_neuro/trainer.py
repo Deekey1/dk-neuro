@@ -1,6 +1,7 @@
 from __future__ import annotations
 import math
 import random
+import threading
 import time
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple, Any
@@ -59,6 +60,10 @@ class DKNeuroEngine:
         self.loaded_universal_id: Optional[str] = None
         self.active_profile: str = "base"
         self.active_model_id: str = "qwen3-30b-a3b"
+        self._model_lock = threading.RLock()
+        self._switching_model: bool = False
+        self._switching_target: Optional[str] = None
+        self._last_info_snapshot: Optional[Dict[str, Any]] = None
 
         # Encoded training tensors
         self.encoded_samples: List[Dict[str, Any]] = []
@@ -143,6 +148,25 @@ class DKNeuroEngine:
             return self.universal_backend
         return None
 
+    def _capture_info_snapshot(self) -> None:
+        native = self.get_active_native_backend()
+        if native is not None:
+            self._last_info_snapshot = {
+                "model_config": native.get_config_summary(),
+                "params": native.count_parameters(),
+                "device": str(native.device),
+                "active_profile": self.active_profile,
+                "active_model_id": self.active_model_id,
+            }
+        elif self.model is not None:
+            self._last_info_snapshot = {
+                "model_config": self.config.to_dict(),
+                "params": self.model.count_parameters(),
+                "device": str(self.device),
+                "active_profile": self.active_profile,
+                "active_model_id": self.active_model_id,
+            }
+
     def _release_gpu_backends(self, keep: Optional[str] = None) -> None:
         import gc
         changed = False
@@ -174,34 +198,42 @@ class DKNeuroEngine:
             return {"status": "not_ready", "model_id": entry["id"]}
 
         mid = entry["id"]
-        if self.universal_backend is not None and self.loaded_universal_id != mid:
-            self._release_gpu_backends(keep=None)
-        else:
-            self._release_gpu_backends(keep="universal_hf")
+        with self._model_lock:
+            prev_switching = self._switching_model
+            prev_target = self._switching_target
+            self._switching_model = True
+            self._switching_target = mid
+            try:
+                if self.universal_backend is not None and self.loaded_universal_id != mid:
+                    self._release_gpu_backends(keep=None)
+                else:
+                    self._release_gpu_backends(keep="universal_hf")
 
-        if self.universal_backend is None:
-            self.universal_backend = UniversalHFNativeBackend(
-                model_dir=target_dir,
-                cache_dir=self.checkpoint_dir,
-                model_id=mid,
-                display_name=entry.get("name") or target_dir.name,
-            )
-            self.loaded_universal_id = mid
+                if self.universal_backend is None:
+                    self.universal_backend = UniversalHFNativeBackend(
+                        model_dir=target_dir,
+                        cache_dir=self.checkpoint_dir,
+                        model_id=mid,
+                        display_name=entry.get("name") or target_dir.name,
+                    )
+                    self.loaded_universal_id = mid
 
-        self.active_profile = "universal_hf"
-        self.active_model_id = mid
-        if self.model is None and self.tokenizer_path.exists() and self.base_ckpt_path.exists():
-            self.load_base_checkpoint()
-            self.active_profile = "universal_hf"
-            self.active_model_id = mid
-        return {
-            "status": "loaded_universal_hf",
-            "profile": "universal_hf",
-            "model_id": mid,
-            "device": str(self.universal_backend.device),
-            "params": self.universal_backend.count_parameters(),
-            "model_config": self.universal_backend.get_config_summary(),
-        }
+                self.active_profile = "universal_hf"
+                self.active_model_id = mid
+                if self.model is None and self.tokenizer_path.exists() and self.base_ckpt_path.exists():
+                    self.load_base_checkpoint(set_active=False)
+                self._capture_info_snapshot()
+                return {
+                    "status": "loaded_universal_hf",
+                    "profile": "universal_hf",
+                    "model_id": mid,
+                    "device": str(self.universal_backend.device),
+                    "params": self.universal_backend.count_parameters(),
+                    "model_config": self.universal_backend.get_config_summary(),
+                }
+            finally:
+                self._switching_model = prev_switching
+                self._switching_target = prev_target
 
     def load_inkling_loop(self) -> Dict[str, Any]:
         from .inkling_loop_engine import InklingLoopNativeBackend
@@ -209,24 +241,32 @@ class DKNeuroEngine:
         if not self._is_hf_dir_ready(self.inkling_dir):
             return {"status": "not_ready", "inkling_status": self.get_inkling_download_status()}
 
-        self._release_gpu_backends(keep="inkling2")
-        if self.inkling_backend is None:
-            self.inkling_backend = InklingLoopNativeBackend(self.inkling_dir, self.checkpoint_dir)
+        with self._model_lock:
+            prev_switching = self._switching_model
+            prev_target = self._switching_target
+            self._switching_model = True
+            self._switching_target = "inkling-2-mini"
+            try:
+                self._release_gpu_backends(keep="inkling2")
+                if self.inkling_backend is None:
+                    self.inkling_backend = InklingLoopNativeBackend(self.inkling_dir, self.checkpoint_dir)
 
-        self.active_profile = "inkling2"
-        self.active_model_id = "inkling-2-mini"
-        if self.model is None and self.tokenizer_path.exists() and self.base_ckpt_path.exists():
-            self.load_base_checkpoint()
-            self.active_profile = "inkling2"
-            self.active_model_id = "inkling-2-mini"
-        return {
-            "status": "loaded_inkling2",
-            "profile": "inkling2",
-            "model_id": "inkling-2-mini",
-            "device": str(self.inkling_backend.device),
-            "params": self.inkling_backend.count_parameters(),
-            "model_config": self.inkling_backend.get_config_summary(),
-        }
+                self.active_profile = "inkling2"
+                self.active_model_id = "inkling-2-mini"
+                if self.model is None and self.tokenizer_path.exists() and self.base_ckpt_path.exists():
+                    self.load_base_checkpoint(set_active=False)
+                self._capture_info_snapshot()
+                return {
+                    "status": "loaded_inkling2",
+                    "profile": "inkling2",
+                    "model_id": "inkling-2-mini",
+                    "device": str(self.inkling_backend.device),
+                    "params": self.inkling_backend.count_parameters(),
+                    "model_config": self.inkling_backend.get_config_summary(),
+                }
+            finally:
+                self._switching_model = prev_switching
+                self._switching_target = prev_target
 
     def load_qwen_moe(self, custom_dir: Optional[Path] = None, model_id: str = "qwen3-30b-a3b") -> Dict[str, Any]:
         from .qwen_moe_engine import QwenMoENativeBackend
@@ -235,54 +275,63 @@ class DKNeuroEngine:
         if not self._is_hf_dir_ready(target_dir):
             return {"status": "not_ready", "model_id": model_id}
 
-        if self.inkling_backend is not None or self.universal_backend is not None:
-            self._release_gpu_backends(keep="qwen_moe")
-        if self.qwen_backend is not None and self.loaded_qwen_dir != target_dir:
-            self._release_gpu_backends(keep=None)
+        with self._model_lock:
+            prev_switching = self._switching_model
+            prev_target = self._switching_target
+            self._switching_model = True
+            self._switching_target = model_id
+            try:
+                if self.inkling_backend is not None or self.universal_backend is not None:
+                    self._release_gpu_backends(keep="qwen_moe")
+                if self.qwen_backend is not None and self.loaded_qwen_dir != target_dir:
+                    self._release_gpu_backends(keep=None)
 
-        if self.qwen_backend is None:
-            self.qwen_backend = QwenMoENativeBackend(target_dir, self.checkpoint_dir)
-            self.loaded_qwen_dir = target_dir
+                if self.qwen_backend is None:
+                    self.qwen_backend = QwenMoENativeBackend(target_dir, self.checkpoint_dir)
+                    self.loaded_qwen_dir = target_dir
 
-        self.active_profile = "qwen_moe"
-        self.active_model_id = model_id
-        # Ensure lightweight scratch model also exists in background for Tab 3 live training
-        if self.model is None:
-            if self.tokenizer_path.exists() and self.base_ckpt_path.exists():
-                self.load_base_checkpoint()
                 self.active_profile = "qwen_moe"
                 self.active_model_id = model_id
-        return {
-            "status": "loaded_qwen_moe",
-            "profile": "qwen_moe",
-            "model_id": model_id,
-            "device": str(self.qwen_backend.device),
-            "params": self.qwen_backend.count_parameters(),
-            "model_config": self.qwen_backend.get_config_summary(),
-        }
+                # Ensure lightweight scratch model also exists in background for Tab 3 live training
+                if self.model is None:
+                    if self.tokenizer_path.exists() and self.base_ckpt_path.exists():
+                        self.load_base_checkpoint(set_active=False)
+                self._capture_info_snapshot()
+                return {
+                    "status": "loaded_qwen_moe",
+                    "profile": "qwen_moe",
+                    "model_id": model_id,
+                    "device": str(self.qwen_backend.device),
+                    "params": self.qwen_backend.count_parameters(),
+                    "model_config": self.qwen_backend.get_config_summary(),
+                }
+            finally:
+                self._switching_model = prev_switching
+                self._switching_target = prev_target
 
     def switch_native_model(self, target: str) -> Dict[str, Any]:
-        t = target.strip().lower()
-        if t in ("inkling", "inkling2", "inkling-2-mini"):
-            return self.load_inkling_loop()
-        if t in ("qwen", "qwen3", "qwen_moe", "qwen3-30b-a3b"):
-            return self.load_qwen_moe()
+        with self._model_lock:
+            t = target.strip().lower()
+            if t in ("inkling", "inkling2", "inkling-2-mini"):
+                return self.load_inkling_loop()
+            if t in ("qwen", "qwen3", "qwen_moe", "qwen3-30b-a3b"):
+                return self.load_qwen_moe()
 
-        entry = self.library.resolve_entry(target)
-        if entry is None:
-            return {"status": "unknown_target", "target": target}
+            entry = self.library.resolve_entry(target)
+            if entry is None:
+                return {"status": "unknown_target", "target": target}
 
-        target_dir = self.checkpoint_dir / entry["local_dir"]
-        if not is_model_dir_ready(target_dir):
-            return {"status": "not_ready", "model_id": entry["id"]}
+            target_dir = self.checkpoint_dir / entry["local_dir"]
+            if not is_model_dir_ready(target_dir):
+                return {"status": "not_ready", "model_id": entry["id"]}
 
-        specs = read_local_config_specs(target_dir)
-        eng_type = entry.get("engine_type") or specs.get("engine_type") or "universal_hf"
-        if eng_type == "inkling2" and target_dir.resolve() == self.inkling_dir.resolve():
-            return self.load_inkling_loop()
-        if eng_type == "qwen_moe":
-            return self.load_qwen_moe(custom_dir=target_dir, model_id=entry["id"])
-        return self.load_universal_hf(entry)
+            specs = read_local_config_specs(target_dir)
+            eng_type = entry.get("engine_type") or specs.get("engine_type") or "universal_hf"
+            if eng_type == "inkling2" and target_dir.resolve() == self.inkling_dir.resolve():
+                return self.load_inkling_loop()
+            if eng_type == "qwen_moe":
+                return self.load_qwen_moe(custom_dir=target_dir, model_id=entry["id"])
+            return self.load_universal_hf(entry)
 
     def init_or_load(self) -> Dict[str, Any]:
         """Prefers Qwen1.5-MoE-A2.7B if fully downloaded, then Ultra, then Base."""
@@ -589,55 +638,61 @@ class DKNeuroEngine:
         }
         torch.save(payload, self.base_ckpt_path)
 
-    def load_base_checkpoint(self) -> Dict[str, Any]:
-        self.tokenizer = BilingualBPETokenizer.load(self.tokenizer_path)
-        ckpt = torch.load(self.base_ckpt_path, map_location="cpu", weights_only=False)
-        cfg_dict = ckpt["config"]
-        self.config = DKNeuroConfig(**cfg_dict)
-        self.device = select_device(self.config.d_model)
-        self._encode_dataset()
-        self.model = DKNeuroModel(self.config).to(self.device)
-        self.model.load_state_dict(ckpt["state_dict"])
-        self.model.eval()
-        self.active_profile = "base"
-        self._reset_optimizer(lr=1e-3)
-        self.train_step_count = int(ckpt.get("train_step_count", 0))
-        self.loss_history = list(ckpt.get("loss_history", []))
-        return {
-            "status": "loaded_pretrained",
-            "profile": self.active_profile,
-            "device": str(self.device),
-            "step": self.train_step_count,
-            "params": self.model.count_parameters(),
-        }
+    def load_base_checkpoint(self, set_active: bool = True) -> Dict[str, Any]:
+        with self._model_lock:
+            self.tokenizer = BilingualBPETokenizer.load(self.tokenizer_path)
+            ckpt = torch.load(self.base_ckpt_path, map_location="cpu", weights_only=False)
+            cfg_dict = ckpt["config"]
+            self.config = DKNeuroConfig(**cfg_dict)
+            self.device = select_device(self.config.d_model)
+            self._encode_dataset()
+            self.model = DKNeuroModel(self.config).to(self.device)
+            self.model.load_state_dict(ckpt["state_dict"])
+            self.model.eval()
+            if set_active:
+                self.active_profile = "base"
+            self._reset_optimizer(lr=1e-3)
+            self.train_step_count = int(ckpt.get("train_step_count", 0))
+            self.loss_history = list(ckpt.get("loss_history", []))
+            if set_active:
+                self._capture_info_snapshot()
+            return {
+                "status": "loaded_pretrained",
+                "profile": self.active_profile,
+                "device": str(self.device),
+                "step": self.train_step_count,
+                "params": self.model.count_parameters(),
+            }
 
     def load_ultra_bundle(self, bundle_path: Optional[Path] = None) -> Dict[str, Any]:
         """Loads a single-file Google Ultra checkpoint bundle (`dk_neuro_ultra.pt`)."""
-        target = bundle_path or self.ultra_ckpt_path
-        bundle = torch.load(target, map_location="cpu", weights_only=False)
-        if "tokenizer" in bundle:
-            self.tokenizer = BilingualBPETokenizer.from_dict(bundle["tokenizer"])
-        elif self.tokenizer_path.exists():
-            self.tokenizer = BilingualBPETokenizer.load(self.tokenizer_path)
+        with self._model_lock:
+            target = bundle_path or self.ultra_ckpt_path
+            bundle = torch.load(target, map_location="cpu", weights_only=False)
+            if "tokenizer" in bundle:
+                self.tokenizer = BilingualBPETokenizer.from_dict(bundle["tokenizer"])
+            elif self.tokenizer_path.exists():
+                self.tokenizer = BilingualBPETokenizer.load(self.tokenizer_path)
 
-        cfg_dict = bundle["config"]
-        self.config = DKNeuroConfig(**cfg_dict)
-        self.device = select_device(self.config.d_model)
-        self._encode_dataset()
-        self.model = DKNeuroModel(self.config).to(self.device)
-        self.model.load_state_dict(bundle["state_dict"], strict=False)
-        self.model.eval()
-        if float(self.model.refusal_vectors.abs().max().item()) < 1e-6:
-            self.compute_refusal_vectors()
-        self.active_profile = "ultra"
-        self._reset_optimizer(lr=5e-4)
-        self.train_step_count = int(bundle.get("train_step_count", 4000))
-        self.loss_history = list(bundle.get("loss_history", []))
-        return {
-            "status": "loaded_ultra",
-            "profile": self.active_profile,
-            "device": str(self.device),
-            "step": self.train_step_count,
-            "params": self.model.count_parameters(),
-            "model_config": self.config.to_dict(),
-        }
+            cfg_dict = bundle["config"]
+            self.config = DKNeuroConfig(**cfg_dict)
+            self.device = select_device(self.config.d_model)
+            self._encode_dataset()
+            self.model = DKNeuroModel(self.config).to(self.device)
+            self.model.load_state_dict(bundle["state_dict"], strict=False)
+            self.model.eval()
+            if float(self.model.refusal_vectors.abs().max().item()) < 1e-6:
+                self.compute_refusal_vectors()
+            self.active_profile = "ultra"
+            self._reset_optimizer(lr=5e-4)
+            self.train_step_count = int(bundle.get("train_step_count", 4000))
+            self.loss_history = list(bundle.get("loss_history", []))
+            self._capture_info_snapshot()
+            return {
+                "status": "loaded_ultra",
+                "profile": self.active_profile,
+                "device": str(self.device),
+                "step": self.train_step_count,
+                "params": self.model.count_parameters(),
+                "model_config": self.config.to_dict(),
+            }

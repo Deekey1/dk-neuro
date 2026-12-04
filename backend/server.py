@@ -98,16 +98,23 @@ class CancelDownloadRequest(BaseModel):
 
 def _ensure_latest_moe_loaded() -> Dict[str, Any]:
     q_stat = engine.get_qwen_download_status()
-    if engine.active_profile == "inkling2" and engine.inkling_backend is not None:
+    # Never trigger background model loading while switching models or when any native backend profile is active.
+    if engine._switching_model:
         return q_stat
-    if engine.active_profile == "universal_hf" and engine.universal_backend is not None:
+    if engine.active_profile in ("qwen_moe", "inkling2", "universal_hf"):
         return q_stat
-    if q_stat.get("qwen3_ready") and engine.loaded_qwen_dir != engine.qwen3_dir:
-        engine.load_qwen_moe()
-    elif q_stat["ready"] and engine.active_profile not in ("qwen_moe", "inkling2", "universal_hf"):
-        engine.load_qwen_moe()
-    elif engine.active_profile == "base" and engine.ultra_ckpt_path.exists():
-        engine.load_ultra_bundle()
+    # Only auto-upgrade from base/ultra if no other thread is currently loading a model.
+    if not engine._model_lock.acquire(blocking=False):
+        return q_stat
+    try:
+        if engine._switching_model or engine.active_profile in ("qwen_moe", "inkling2", "universal_hf"):
+            return q_stat
+        if q_stat["ready"]:
+            engine.load_qwen_moe()
+        elif engine.active_profile == "base" and engine.ultra_ckpt_path.exists():
+            engine.load_ultra_bundle()
+    finally:
+        engine._model_lock.release()
     return q_stat
 
 
@@ -124,6 +131,32 @@ def get_info() -> Dict[str, Any]:
             "device": str(native.device),
             "active_profile": engine.active_profile,
             "active_model_id": engine.active_model_id,
+            "switching": engine._switching_model,
+            "switching_target": engine._switching_target,
+            "has_ultra_checkpoint": engine.ultra_ckpt_path.exists(),
+            "qwen_status": q_stat,
+            "inkling_status": ink_stat,
+            "train_step": engine.train_step_count,
+            "loss_history": engine.loss_history[-200:],
+            "has_base_checkpoint": engine.base_ckpt_path.exists(),
+            "dataset_size": len(engine.encoded_samples),
+            "suggested_prompts": SUGGESTED_PROMPTS,
+            "knowledge": {
+                "components": COMPONENT_KNOWLEDGE,
+                "faults": FAULT_KNOWLEDGE,
+            },
+        }
+
+    snap = engine._last_info_snapshot
+    if engine._switching_model and snap is not None:
+        return {
+            "model_config": snap["model_config"],
+            "params": snap["params"],
+            "device": snap["device"],
+            "active_profile": snap["active_profile"],
+            "active_model_id": snap["active_model_id"],
+            "switching": True,
+            "switching_target": engine._switching_target,
             "has_ultra_checkpoint": engine.ultra_ckpt_path.exists(),
             "qwen_status": q_stat,
             "inkling_status": ink_stat,
@@ -145,6 +178,8 @@ def get_info() -> Dict[str, Any]:
         "device": str(engine.device),
         "active_profile": engine.active_profile,
         "active_model_id": engine.active_model_id,
+        "switching": engine._switching_model,
+        "switching_target": engine._switching_target,
         "has_ultra_checkpoint": engine.ultra_ckpt_path.exists(),
         "qwen_status": q_stat,
         "inkling_status": ink_stat,
@@ -206,30 +241,40 @@ def cancel_model_download(req: CancelDownloadRequest) -> Dict[str, Any]:
 
 @app.delete("/api/models/{model_id}")
 def delete_installed_model(model_id: str) -> Dict[str, Any]:
+    if engine._switching_model and engine._switching_target and model_id.lower() == engine._switching_target.lower():
+        return {"status": "cannot_delete_active", "model_id": model_id}
     return engine.library.delete_model(model_id, engine.active_model_id)
 
 
 @app.post("/api/model/load_ultra")
-def load_ultra_if_present() -> Dict[str, Any]:
-    if engine.active_profile in ("qwen_moe", "inkling2", "universal_hf") and engine.get_active_native_backend() is not None:
+async def load_ultra_if_present() -> Dict[str, Any]:
+    if engine._switching_model:
         return {
-            "status": "already_loaded",
+            "status": "switching",
             "profile": engine.active_profile,
             "model_id": engine.active_model_id,
+            "switching_target": engine._switching_target,
         }
-    q_stat = engine.get_qwen_download_status()
-    if q_stat["ready"]:
-        return engine.load_qwen_moe()
-    import shutil
-    if not engine.ultra_ckpt_path.exists():
-        dl_candidate = Path.home() / "Downloads" / "dk_neuro_ultra.pt"
-        if dl_candidate.exists():
-            shutil.copy2(dl_candidate, engine.ultra_ckpt_path)
-    if not engine.ultra_ckpt_path.exists():
-        return {"status": "missing", "expected_path": str(engine.ultra_ckpt_path)}
-    res = engine.load_ultra_bundle()
-    res["probes"] = engine.quick_probe_samples()
-    return res
+    async with gpu_lock:
+        if engine.active_profile in ("qwen_moe", "inkling2", "universal_hf") and engine.get_active_native_backend() is not None:
+            return {
+                "status": "already_loaded",
+                "profile": engine.active_profile,
+                "model_id": engine.active_model_id,
+            }
+        q_stat = engine.get_qwen_download_status()
+        if q_stat["ready"]:
+            return await asyncio.to_thread(engine.load_qwen_moe)
+        import shutil
+        if not engine.ultra_ckpt_path.exists():
+            dl_candidate = Path.home() / "Downloads" / "dk_neuro_ultra.pt"
+            if dl_candidate.exists():
+                shutil.copy2(dl_candidate, engine.ultra_ckpt_path)
+        if not engine.ultra_ckpt_path.exists():
+            return {"status": "missing", "expected_path": str(engine.ultra_ckpt_path)}
+        res = await asyncio.to_thread(engine.load_ultra_bundle)
+        res["probes"] = await asyncio.to_thread(engine.quick_probe_samples)
+        return res
 
 
 @app.post("/api/model/upload_ultra")
@@ -237,15 +282,15 @@ async def upload_ultra_bundle(request: Request) -> Dict[str, Any]:
     body = await request.body()
     if len(body) < 1024:
         return {"status": "invalid_file"}
-    engine.ultra_ckpt_path.write_bytes(body)
-    res = engine.load_ultra_bundle()
-    res["probes"] = engine.quick_probe_samples()
-    return res
+    async with gpu_lock:
+        engine.ultra_ckpt_path.write_bytes(body)
+        res = await asyncio.to_thread(engine.load_ultra_bundle)
+        res["probes"] = await asyncio.to_thread(engine.quick_probe_samples)
+        return res
 
 
 @app.post("/api/tokenize")
 def tokenize_prompt(req: TokenizeRequest) -> Dict[str, Any]:
-    _ensure_latest_moe_loaded()
     native = engine.get_active_native_backend()
     if native is not None:
         return native.encode_with_trace(req.prompt)
@@ -430,29 +475,35 @@ def reset_model() -> Dict[str, Any]:
 
 @app.post("/api/model/restore")
 def restore_model() -> Dict[str, Any]:
-    was_qwen = engine.active_profile == "qwen_moe" and engine.qwen_backend is not None
+    prev_native = (
+        engine.active_profile
+        if engine.active_profile in ("qwen_moe", "inkling2", "universal_hf")
+        and engine.get_active_native_backend() is not None
+        else None
+    )
     if engine.ultra_ckpt_path.exists() and engine.active_profile == "ultra":
         res = engine.load_ultra_bundle()
     else:
-        res = engine.load_base_checkpoint()
-    if was_qwen:
-        engine.active_profile = "qwen_moe"
-        res["profile"] = "qwen_moe"
+        res = engine.load_base_checkpoint(set_active=(prev_native is None))
+    if prev_native is not None:
+        engine.active_profile = prev_native
+        res["profile"] = prev_native
     res["probes"] = engine.quick_probe_samples()
     res["loss_history"] = engine.loss_history[-200:]
     return res
 
 
 @app.post("/api/model/switch_profile")
-def switch_profile(req: Dict[str, str]) -> Dict[str, Any]:
+async def switch_profile(req: Dict[str, str]) -> Dict[str, Any]:
     prof = req.get("profile", "qwen_moe")
-    if prof == "qwen_moe" and engine.get_qwen_download_status()["ready"]:
-        return engine.load_qwen_moe()
-    if prof == "base" and engine.base_ckpt_path.exists():
-        return engine.load_base_checkpoint()
-    if prof == "ultra" and engine.ultra_ckpt_path.exists():
-        return engine.load_ultra_bundle()
-    return {"status": "unavailable"}
+    async with gpu_lock:
+        if prof == "qwen_moe" and engine.get_qwen_download_status()["ready"]:
+            return await asyncio.to_thread(engine.load_qwen_moe)
+        if prof == "base" and engine.base_ckpt_path.exists():
+            return await asyncio.to_thread(engine.load_base_checkpoint)
+        if prof == "ultra" and engine.ultra_ckpt_path.exists():
+            return await asyncio.to_thread(engine.load_ultra_bundle)
+        return {"status": "unavailable"}
 
 
 @app.post("/api/train/step")
