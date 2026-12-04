@@ -474,6 +474,8 @@ class CodeSandboxManager:
             "PATH": "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin",
             "HOME": str(sdir),
             "TMPDIR": str(tmp_dir),
+            "DARWIN_USER_TEMP_DIR": str(tmp_dir),
+            "DARWIN_USER_CACHE_DIR": str(tmp_dir),
             "LANG": "en_US.UTF-8",
             "LC_ALL": "en_US.UTF-8",
             "PYTHONUNBUFFERED": "1",
@@ -511,8 +513,15 @@ class CodeSandboxManager:
                     out_bin.unlink()
                 except OSError:
                     pass
+            rs_cmd = [rs_bin, "-O", str(entry_path), "-o", str(out_bin)]
+            clt_clang = Path("/Library/Developer/CommandLineTools/usr/bin/clang")
+            clt_sdk = Path("/Library/Developer/CommandLineTools/SDKs/MacOSX.sdk")
+            if clt_clang.exists():
+                rs_cmd.extend(["-C", f"linker={clt_clang}"])
+            if clt_sdk.exists():
+                clean_env["SDKROOT"] = str(clt_sdk)
             exec_steps = [
-                ("compile", [rs_bin, "-O", str(entry_path), "-o", str(out_bin)]),
+                ("compile", rs_cmd),
                 ("run", [str(out_bin)]),
             ]
         else:
