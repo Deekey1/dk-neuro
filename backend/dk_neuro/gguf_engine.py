@@ -366,6 +366,9 @@ class GGUFNativeBackend:
         self.primary_gguf = primary
         self.mmproj_path: Optional[Path] = find_mmproj_gguf(model_dir)
         self.supports_vision: bool = self.mmproj_path is not None
+        self.mmproj_meta: Dict[str, Any] = parse_gguf_metadata(self.mmproj_path) if self.mmproj_path else {}
+        self.vision_patch_size: int = int(self.mmproj_meta.get("clip.vision.patch_size") or 16)
+        self.vision_spatial_merge: int = int(self.mmproj_meta.get("clip.vision.spatial_merge_size") or 2)
 
         self.gguf_meta = parse_gguf_metadata(primary)
         self.arch = str(self.gguf_meta.get("general.architecture") or "llama")
@@ -508,6 +511,10 @@ class GGUFNativeBackend:
         if self.has_engram:
             # Official Unsloth Qwen4 Engram recipe: keep 20B per-layer token embeddings lazy on CPU/mmap
             cmd.extend(["-lzm", "on", "-ot", "per_layer_token_embd=CPU"])
+        if str(self.gguf_meta.get("tokenizer.ggml.pre") or "").lower() == "qwen4":
+            # In upstream llama.cpp (src/llama-vocab.cpp), tokenizer.ggml.pre=="qwen4" aliases LLAMA_VOCAB_PRE_TYPE_QWEN35;
+            # overriding it guarantees compatibility with llama.cpp 1.1.0 builds that predate the alias string.
+            cmd.extend(["--override-kv", "tokenizer.ggml.pre=str:qwen35"])
         if self.mmproj_path is not None:
             cmd.extend([
                 "--mmproj", str(self.mmproj_path),
@@ -878,7 +885,11 @@ class GGUFNativeBackend:
     ) -> Iterator[Dict[str, Any]]:
         vision_info: Optional[Dict[str, Any]] = None
         if images and images[0]:
-            vision_info = analyze_image_b64(images[0])
+            vision_info = analyze_image_b64(
+                images[0],
+                patch_size_px=self.vision_patch_size,
+                spatial_merge=self.vision_spatial_merge,
+            )
 
         tok_trace = self.encode_with_trace(prompt)
         messages, sys_tokens, mem_spans_meta, rag_meta = self._build_messages_and_accounting(
