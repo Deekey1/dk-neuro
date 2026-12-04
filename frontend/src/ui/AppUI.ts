@@ -228,6 +228,11 @@ export class AppUI {
   private isGenerating = false;
   private followLiveStream = true;
   private genAbortCtrl: AbortController | null = null;
+  private genStartMs = 0;
+  private genFirstTokenMs = 0;
+  private genTimerId: number | null = null;
+  private genStageLabel = '';
+  private genTokenCount = 0;
 
   // Vision & Multimodal Image Analysis state
   private pendingImageDataUrl: string | null = null;
@@ -252,6 +257,10 @@ export class AppUI {
     faultName?: string;
     healthyAnswer?: string | null;
     isStreaming?: boolean;
+    errorMessage?: string | null;
+    elapsedSec?: number;
+    tokenCount?: number;
+    tokPerSec?: number;
   }> = [];
 
   constructor(root: HTMLElement) {
@@ -761,7 +770,48 @@ export class AppUI {
     }, 35);
   }
 
+  private formatLiveGenTimerText(): string {
+    const elapsed = Math.max(0, (performance.now() - this.genStartMs) / 1000);
+    if (this.genTokenCount > 0 && this.genFirstTokenMs > 0) {
+      const genDur = Math.max(0.05, (performance.now() - this.genFirstTokenMs) / 1000);
+      const tps = this.genTokenCount / genDur;
+      return `${this.genStageLabel} · ${this.genTokenCount} ток. · ${tps.toFixed(1)} t/s · ${elapsed.toFixed(1)} с`;
+    }
+    return `${this.genStageLabel} · ${elapsed.toFixed(1)} с`;
+  }
+
+  private startGenTimer(hasImage: boolean): void {
+    this.stopGenTimer();
+    this.genStartMs = performance.now();
+    this.genFirstTokenMs = 0;
+    this.genTokenCount = 0;
+    this.genStageLabel = hasImage
+      ? 'Анализ изображения (ViT + mmproj) и prefill'
+      : 'Прогрев промпта в слоях (Prefill)';
+    this.genTimerId = window.setInterval(() => {
+      if (!this.isGenerating) {
+        this.stopGenTimer();
+        return;
+      }
+      const txt = this.formatLiveGenTimerText();
+      const elBubble = document.getElementById('ag-live-thinking-text');
+      if (elBubble) elBubble.textContent = txt;
+      const elRole = document.getElementById('ag-live-role-timer');
+      if (elRole) elRole.textContent = txt;
+      const elBanner = document.getElementById('ag-gen-banner-text');
+      if (elBanner) elBanner.textContent = txt;
+    }, 100);
+  }
+
+  private stopGenTimer(): void {
+    if (this.genTimerId !== null) {
+      window.clearInterval(this.genTimerId);
+      this.genTimerId = null;
+    }
+  }
+
   private stopGeneration(): void {
+    this.stopGenTimer();
     if (this.genAbortCtrl) {
       this.genAbortCtrl.abort();
       this.genAbortCtrl = null;
@@ -923,6 +973,7 @@ export class AppUI {
     }
     this.isTypingDraft = false;
     this.isGenerating = true;
+    this.startGenTimer(Boolean(attachedImg));
     this.followLiveStream = true;
     this.userPinnedInspector = false;
     this.samplingDirty = false;
@@ -951,6 +1002,10 @@ export class AppUI {
       faultName: isFault ? fMeta.short : undefined,
       healthyAnswer: null as string | null,
       isStreaming: true,
+      errorMessage: null as string | null,
+      elapsedSec: undefined as number | undefined,
+      tokenCount: undefined as number | undefined,
+      tokPerSec: undefined as number | undefined,
     };
     this.chatHistory.push(liveTurn);
     if (this.chatHistory.length > 24) this.chatHistory.shift();
@@ -1027,6 +1082,9 @@ export class AppUI {
             if (evt.vision_init) {
               this.activeVisionInfo = evt.vision_init;
               this.scene.setVisionImage(evt.vision_init);
+              this.genStageLabel = evt.vision_init.supports_vision
+                ? `ViT-кодирование (${evt.vision_init.vision_tokens_count} ток.) и prefill`
+                : 'Обработка промпта в слоях (Prefill)';
             }
             this.scene.renderLiveTokenPreview(evt.tokenization, false);
             this.renderBottomDock();
@@ -1038,6 +1096,11 @@ export class AppUI {
               this.trace.generated_token_ids.push(evt.token_id);
               this.trace.generated_tokens.push(evt.token_display);
             }
+            if (this.genFirstTokenMs === 0) {
+              this.genFirstTokenMs = performance.now();
+              this.genStageLabel = 'Генерация';
+            }
+            this.genTokenCount = this.trace.generated_tokens.length;
             this.trace.answer = evt.answer;
             liveTurn.tokens = [...this.trace.generated_tokens];
             liveTurn.fullAnswer = evt.answer;
@@ -1047,7 +1110,12 @@ export class AppUI {
               this.currentStageIdx = evt.step.micro_stages.length - 1;
               this.subPhase = 0.85;
               this.isPlaying = false;
-              this.syncSceneToPlayback();
+              try {
+                this.syncSceneToPlayback();
+              } catch (sceneErr) {
+                console.error('3D scene sync error on step:', sceneErr);
+              }
+              this.updateChatMessagesView();
               this.renderBottomDock();
               this.renderInspector();
             } else {
@@ -1057,15 +1125,29 @@ export class AppUI {
           },
           onDone: (evt) => {
             if (abortCtrl.signal.aborted || !this.trace) return;
+            const totalElapsed = Math.max(0.05, (performance.now() - this.genStartMs) / 1000);
+            const tokCnt = evt.generated_tokens?.length ?? this.trace.generated_tokens.length;
+            const genSpan =
+              this.genFirstTokenMs > 0
+                ? Math.max(0.05, (performance.now() - this.genFirstTokenMs) / 1000)
+                : totalElapsed;
+            this.stopGenTimer();
             this.trace.answer = evt.answer;
             this.trace.healthy_comparison = evt.healthy_comparison;
             liveTurn.fullAnswer = evt.answer;
             liveTurn.healthyAnswer = evt.healthy_comparison?.healthy_answer ?? null;
             liveTurn.isStreaming = false;
+            liveTurn.elapsedSec = Number(totalElapsed.toFixed(1));
+            liveTurn.tokenCount = tokCnt;
+            liveTurn.tokPerSec = tokCnt > 0 ? Number((tokCnt / genSpan).toFixed(1)) : 0;
             this.isGenerating = false;
             this.genAbortCtrl = null;
             this.scene.setGeneratingState(false);
-            this.syncSceneToPlayback();
+            try {
+              this.syncSceneToPlayback();
+            } catch (sceneErr) {
+              console.error('3D scene sync error on done:', sceneErr);
+            }
             const lastMem = this.trace.steps.at(-1)?.memory;
             if (!lastMem || lastMem.turns_count === 0) {
               this.scene.renderStaticMemoryStack(
@@ -1091,8 +1173,10 @@ export class AppUI {
     } catch (err: any) {
       if (err?.name === 'AbortError' || abortCtrl.signal.aborted) return;
       console.error('Stream generation error:', err);
+      this.stopGenTimer();
       liveTurn.isStreaming = false;
-      liveTurn.fullAnswer = liveTurn.fullAnswer || `Ошибка генерации: ${String(err)}`;
+      liveTurn.elapsedSec = Number(Math.max(0.1, (performance.now() - this.genStartMs) / 1000).toFixed(1));
+      liveTurn.errorMessage = `Ошибка: ${String(err?.message || err)}`;
       this.isGenerating = false;
       this.genAbortCtrl = null;
       this.scene.setGeneratingState(false);
@@ -1855,8 +1939,14 @@ export class AppUI {
       const isLatest = idx === this.chatHistory.length - 1 && !this.isTypingDraft;
       let botBody = '';
       if (turn.isStreaming) {
+        const liveTxt = this.formatLiveGenTimerText();
         if (!turn.fullAnswer) {
-          botBody = `<span style="color:#7dd3fc;">⚡ Синтез ответа${turn.imageDataUrl ? ' (Vision + LLM)' : ''}...</span><span class="live-caret">▍</span>`;
+          botBody = `
+            <div class="ag-thinking-row">
+              <span class="gen-spinner"></span>
+              <span class="ag-thinking-text" id="ag-live-thinking-text">${this.escapeHtml(liveTxt)}</span>
+            </div>
+          `;
         } else {
           botBody = `<span>${this.escapeHtml(turn.fullAnswer)}</span><span class="live-caret">▍</span>`;
         }
@@ -1881,15 +1971,26 @@ export class AppUI {
         ? `<div class="ag-user-img-wrap"><img src="${turn.imageDataUrl}" class="ag-user-img-thumb" alt="Изображение" /></div>`
         : '';
 
+      const roleMetaHtml = turn.isStreaming
+        ? `<span class="ag-role-live"><span class="gen-spinner sm"></span><span id="ag-live-role-timer">${this.escapeHtml(this.formatLiveGenTimerText())}</span></span>`
+        : turn.elapsedSec !== undefined
+          ? `<span class="ag-role-done">✓ ${turn.tokenCount ?? 0} ток. · ${turn.elapsedSec.toFixed(1)} с${turn.tokPerSec ? ` · ${turn.tokPerSec} t/s` : ''}</span>`
+          : '';
+
+      const errHtml = turn.errorMessage
+        ? `<div class="ag-turn-error">${this.escapeHtml(turn.errorMessage)}</div>`
+        : '';
+
       return `
         <div class="ag-turn">
           <div class="ag-role user"><span>Вы${turn.imageDataUrl ? ' · 🖼 Vision' : ''}</span></div>
           <div class="ag-user-msg">${imgThumbHtml}${this.escapeHtml(turn.prompt)}</div>
           <div class="ag-role assistant ${turn.isFault ? 'fault' : ''}">
             <span>DK NEURO</span>
-            ${turn.faultName ? `<span>⚡ ${this.escapeHtml(turn.faultName)}</span>` : ''}
+            ${turn.faultName ? `<span>⚡ ${this.escapeHtml(turn.faultName)}</span>` : roleMetaHtml}
           </div>
           <div class="ag-bot-msg ${turn.isFault ? 'fault' : ''}">${botBody}</div>
+          ${errHtml}
           ${
             turn.isFault && turn.healthyAnswer
               ? `<div style="font-size:11px;color:#6ee7b7;padding-left:8px;">Норма: ${this.escapeHtml(turn.healthyAnswer)}</div>`
@@ -2164,6 +2265,17 @@ export class AppUI {
           ${this.buildChatTurnsHtml()}
         </div>
         ${
+          this.isGenerating
+            ? `
+              <div class="ag-gen-banner" id="ag-gen-banner">
+                <span class="gen-spinner"></span>
+                <span class="ag-gen-banner-text" id="ag-gen-banner-text">${this.escapeHtml(this.formatLiveGenTimerText())}</span>
+                <button class="ag-gen-stop-mini" id="btn-gen-banner-stop" title="Остановить генерацию">■ Стоп</button>
+              </div>
+            `
+            : ''
+        }
+        ${
           this.pendingImageDataUrl
             ? `
               <div class="ag-vision-preview" id="ag-vision-preview">
@@ -2230,6 +2342,9 @@ export class AppUI {
     });
     document.getElementById('btn-clear-vision-img')?.addEventListener('click', () => {
       this.clearPendingImage(true);
+    });
+    document.getElementById('btn-gen-banner-stop')?.addEventListener('click', () => {
+      this.stopGeneration();
     });
 
     const chatShell = this.leftBodyEl.querySelector('.ag-chat-shell') as HTMLElement | null;

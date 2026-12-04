@@ -1438,28 +1438,31 @@ class UniversalHFNativeBackend:
                 generated_ids.append(next_id)
             partial_answer = self.tokenizer.decode(generated_ids, skip_special_tokens=True).strip()
 
-            n_mat = min(14, len(causal_rows_vis))
-            mat_start = len(causal_rows_vis) - n_mat
+            mat_w = min(14, len(causal_rows_vis))
+            mat_start = max(0, len(causal_rows_vis) - mat_w)
+            causal_window_rows: List[List[float]] = []
+            for r_abs in range(mat_start, len(causal_rows_vis)):
+                full_r = causal_rows_vis[r_abs]
+                sliced = full_r[mat_start : r_abs + 1]
+                row_pad = sliced + [0.0] * max(0, mat_w - len(sliced))
+                causal_window_rows.append(row_pad[:mat_w])
             causal_matrix_payload = {
-                "size": n_mat,
-                "tokens": [t["display"] for t in ctx_tokens[mat_start : mat_start + n_mat]],
-                "rows": [row[mat_start:] for row in causal_rows_vis[mat_start:]],
+                "size": mat_w,
+                "tokens": [t["display"] for t in ctx_tokens[mat_start : mat_start + mat_w]],
+                "rows": causal_window_rows,
                 "sink_col": causal_sink_col[mat_start:],
             }
 
             step_trace = {
-                "step_idx": step_i,
-                "context_tokens": ctx_tokens,
-                "context_len": len(ctx_tokens),
-                "embed_stats": self._cpu_stats(emb_cpu),
-                "embed_barcode": self._cpu_barcode(emb_cpu, bins=24),
-                "embed_lens": active_batch_preds[0],
+                "step_index": step_i,
+                "sequence_tokens": ctx_tokens,
+                "sep_pos": sep_vis_pos,
                 "layers": layers_trace,
                 "micro_stages": micro_stages,
                 "sampling": sampling_info,
                 "memory": step_memory_info,
                 "rag": step_rag_info,
-                "attn_sinks": {
+                "attn_sink": {
                     "mean_sink_share": mean_sink_share,
                     "layer_sink_shares": layer_sink_shares,
                     "layer_bos_sinks": layer_bos_sinks,
@@ -1468,8 +1471,6 @@ class UniversalHFNativeBackend:
                 "causal_matrix": causal_matrix_payload,
                 "partial_answer": partial_answer,
                 "next_token_id": next_id,
-                "next_token_display": sampling_info["chosen_display"],
-                "next_token_text": sampling_info["chosen_text"],
             }
             token_steps.append(step_trace)
 

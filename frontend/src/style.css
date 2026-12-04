@@ -3656,3 +3656,110 @@ body.is-col-resizing * {
   flex-wrap: wrap;
   gap: 5px;
 }
+
+
+/* ============================================================================
+ * Live Thinking Spinner, Elapsed Timer & Generation Status Banner
+ * ============================================================================ */
+@keyframes dkSpin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+.gen-spinner {
+  display: inline-block;
+  width: 13px;
+  height: 13px;
+  border-radius: 50%;
+  border: 2px solid rgba(125, 211, 252, 0.22);
+  border-top-color: #38bdf8;
+  animation: dkSpin 0.72s linear infinite;
+  flex-shrink: 0;
+}
+
+.gen-spinner.sm {
+  width: 10px;
+  height: 10px;
+  border-width: 1.6px;
+}
+
+.ag-thinking-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 4px 2px;
+  color: #7dd3fc;
+  font-family: var(--font-mono);
+  font-size: 11px;
+}
+
+.ag-thinking-text {
+  line-height: 1.35;
+}
+
+.ag-role-live {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-family: var(--font-mono);
+  font-size: 10px;
+  color: #7dd3fc;
+  font-weight: 500;
+}
+
+.ag-role-done {
+  font-family: var(--font-mono);
+  font-size: 9.5px;
+  color: #64748b;
+  font-weight: 400;
+}
+
+.ag-gen-banner {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 9px;
+  margin-bottom: 6px;
+  border-radius: 8px;
+  border: 1px solid rgba(56, 189, 248, 0.34);
+  background: rgba(14, 24, 42, 0.9);
+}
+
+.ag-gen-banner-text {
+  flex: 1;
+  min-width: 0;
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  color: #bae6fd;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.ag-gen-stop-mini {
+  border: 1px solid rgba(251, 191, 36, 0.48);
+  background: rgba(245, 158, 11, 0.16);
+  color: #fef08a;
+  font-family: var(--font-mono);
+  font-size: 10px;
+  padding: 2px 7px;
+  border-radius: 5px;
+  cursor: pointer;
+  flex-shrink: 0;
+}
+
+.ag-gen-stop-mini:hover {
+  background: rgba(245, 158, 11, 0.28);
+}
+
+.ag-turn-error {
+  margin-top: 5px;
+  padding: 5px 8px;
+  border-radius: 6px;
+  border-left: 2px solid #f43f5e;
+  background: rgba(244, 63, 94, 0.1);
+  color: #fda4af;
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+}
