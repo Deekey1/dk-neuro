@@ -160,6 +160,7 @@ export class AppUI {
   private showXRayDrawer = false;
   private showVisMenu = false;
   private showModelMenu = false;
+  private sceneCollapsed = false;
   private isSwitchingModel = false;
   private modelBrowser!: ModelBrowserModal;
   private libraryCache: ModelsLibraryResponse | null = null;
@@ -308,6 +309,12 @@ export class AppUI {
         this.runPrompt(finalText);
       },
     );
+    this.scene.bindCollapseHandler((collapsed) => {
+      this.sceneCollapsed = collapsed;
+      if (this.topBarEl && this.info) {
+        this.renderTopBar();
+      }
+    });
 
     this.modelBrowser = new ModelBrowserModal({
       onSelectModelToLoad: async (modelId, modelName) => {
@@ -337,6 +344,7 @@ export class AppUI {
       this.info.model_config.n_experts,
     );
     this.scene.setLoopedArchMode(Boolean(this.info.model_config.is_looped));
+    this.syncSceneModelBadge();
 
     this.renderTopBar();
     this.renderLeftPanel();
@@ -549,6 +557,27 @@ export class AppUI {
     ta.style.overflowY = ta.scrollHeight > maxH ? 'auto' : 'hidden';
   }
 
+  private syncSceneModelBadge(): void {
+    if (!this.scene || !this.info) return;
+    if (this.info.active_profile === 'unloaded' || this.info.model_config.unloaded) {
+      this.scene.setModelSummaryBadge('Модель выгружена');
+      return;
+    }
+    const cfgAny = this.info.model_config as unknown as Record<string, number>;
+    const rawL = cfgAny.n_raw_layers ?? this.info.model_config.n_layers;
+    const rawE = cfgAny.n_raw_experts ?? this.info.model_config.n_experts;
+    const cleanName = this.info.model_config.model_name
+      .replace(/^DK NEURO ·\s*/i, '')
+      .replace(/\s*\([^)]*\)\s*$/, '')
+      .slice(0, 22);
+    const detail = this.info.model_config.is_looped
+      ? '3×12 Loop'
+      : rawE > 1
+        ? `${rawL}L · ${rawE}E`
+        : `${rawL}L Dense`;
+    this.scene.setModelSummaryBadge(`${cleanName} · ${detail}`);
+  }
+
   private async unloadActiveModel(): Promise<void> {
     if (this.isSwitchingModel) return;
     this.stopGeneration();
@@ -563,6 +592,9 @@ export class AppUI {
       await postUnloadModel();
       this.info = await fetchModelInfo();
       this.trace = null;
+      this.sceneCollapsed = false;
+      this.scene.resetToIdle(true);
+      this.syncSceneModelBadge();
       this.statusNotice = 'Модель выгружена — память GPU/RAM освобождена.';
       await this.modelBrowser?.refreshLibrary(true);
     } catch (err) {
@@ -621,6 +653,9 @@ export class AppUI {
           this.info.model_config.n_experts,
         );
         this.scene.setLoopedArchMode(Boolean(this.info.model_config.is_looped));
+        this.sceneCollapsed = false;
+        this.scene.resetToIdle(true);
+        this.syncSceneModelBadge();
         this.statusNotice = `Активна модель: ${this.info.model_config.model_name.replace('DK NEURO · ', '')}!`;
         if (this.info.active_profile === 'inkling2' || this.info.model_config.is_looped) {
           this.inspected = { kind: 'loop_core', label: 'Циклическое ядро Inkling-2-Mini (3×12)' };
@@ -657,6 +692,12 @@ export class AppUI {
     this.updateChatMessagesView();
 
     if (this.liveTokTimer !== null) window.clearTimeout(this.liveTokTimer);
+    if (liveText.trim().length === 0) {
+      this.isTypingDraft = false;
+      this.updateChatMessagesView();
+      this.scene.setIdleIfNoConversation();
+      return;
+    }
     this.liveTokTimer = window.setTimeout(async () => {
       try {
         const tokTrace = await fetchTokenize(liveText);
@@ -718,7 +759,10 @@ export class AppUI {
       isFault: false,
       visible: false,
     });
+    this.sceneCollapsed = false;
+    this.scene.resetToIdle(true);
     this.inspected = { kind: 'memory', label: 'Память диалога и KV-Cache (очищена)' };
+    this.renderTopBar();
     this.renderLeftPanel();
     this.renderBottomDock();
     this.renderInspector();
@@ -797,9 +841,11 @@ export class AppUI {
     if (this.chatHistory.length > 24) this.chatHistory.shift();
 
     this.scene.renderStaticMemoryStack(completedPrior, this.memoryEnabled);
-    if (this.trace?.tokenization && this.trace.tokenization.prompt === cleanPrompt) {
-      this.scene.renderLiveTokenPreview(this.trace.tokenization, true);
-    }
+    this.scene.beginPrefillPhase(
+      this.trace?.tokenization && this.trace.tokenization.prompt === cleanPrompt
+        ? this.trace.tokenization
+        : undefined,
+    );
     this.scene.update3DAnswerReadout({
       tokens: [],
       activeStepIdx: 0,
@@ -808,6 +854,7 @@ export class AppUI {
       visible: this.mode !== 'training',
       isStreaming: true,
     });
+    this.renderTopBar();
     this.renderLeftPanel();
     this.renderBottomDock();
     this.renderInspector();
@@ -841,7 +888,7 @@ export class AppUI {
               healthy_comparison: null,
               model_params: evt.model_params,
             };
-            this.scene.renderLiveTokenPreview(evt.tokenization, true);
+            this.scene.renderLiveTokenPreview(evt.tokenization, false);
             this.renderBottomDock();
           },
           onStep: (evt) => {
@@ -1257,6 +1304,14 @@ export class AppUI {
         <button class="top-action-btn ${activeDls.length > 0 ? 'active' : ''}" id="btn-open-model-browser" title="Браузер и загрузчик моделей (Hugging Face + GitHub)">
           ${modelsBtnLabel}
         </button>
+        <button
+          class="top-action-btn ${this.sceneCollapsed ? 'active' : ''}"
+          id="btn-toggle-collapse-3d"
+          ${!this.scene?.hasBuiltTower() ? 'disabled' : ''}
+          title="${this.sceneCollapsed ? 'Развернуть все слои и потоки в 3D' : 'Свернуть слои до компактного вида «Промпт ⇄ Ответ»'}"
+        >
+          ${this.sceneCollapsed ? '⊞ Развернуть' : '⊟ Свернуть'}
+        </button>
         <div class="vis-menu-wrap">
           <button class="top-action-btn ${this.showVisMenu || enabledCount < allVisItems.length ? 'active' : ''}" id="btn-toggle-vismenu" title="Включить или отключить отдельные 3D-блоки">
             Слои 3D (${enabledCount}/${allVisItems.length})
@@ -1279,6 +1334,7 @@ export class AppUI {
           this.fault.mode = 'false_refusal';
         }
         if (this.mode === 'training') {
+          this.scene.ensureExpandedForTraining();
           this.inspected = { kind: 'training', label: 'Открытое обучение (Forward + Backprop)' };
           this.scene.update3DAnswerReadout({
             tokens: [],
@@ -1384,6 +1440,12 @@ export class AppUI {
         if (!tgt) return;
         this.switchModelTo(tgt, nm);
       });
+    });
+
+    document.getElementById('btn-toggle-collapse-3d')?.addEventListener('click', (e) => {
+      e.stopPropagation();
+      if (!this.scene.hasBuiltTower()) return;
+      this.scene.setCollapsedMode(!this.scene.getCollapsedMode(), true);
     });
 
     document.getElementById('btn-toggle-vismenu')?.addEventListener('click', (e) => {

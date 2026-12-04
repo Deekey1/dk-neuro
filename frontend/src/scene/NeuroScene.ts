@@ -21,6 +21,10 @@ import type {
   TokenStepTrace,
   TrainStepRecord,
 } from '../types';
+import { PersistentParticlePool, type BezierStreamSpec } from './ParticlePool';
+import { PersistentTokenRunway, type TokenVisualTarget } from './TokenRunway';
+
+export type ScenePhase = 'idle' | 'tokenizing' | 'prefill' | 'active';
 
 interface ClickableMeta {
   element: InspectedElement;
@@ -29,16 +33,45 @@ interface ClickableMeta {
   boxEuler?: THREE.Euler;
 }
 
-interface BezierStreamSpec {
-  p0: THREE.Vector3;
-  p1: THREE.Vector3;
-  p2: THREE.Vector3;
-  colorA: THREE.Color;
-  colorB: THREE.Color;
-  count: number;
-  speed: number;
-  size: number;
-  spread?: number;
+interface LayerNodeTargets {
+  shelfBoost: number;
+  resIntensity: number;
+  resColor: THREE.Color;
+  routerIntensity: number;
+  routerColor: THREE.Color;
+  headIntensities: number[];
+  headColors: THREE.Color[];
+  expertIntensities: number[];
+  expertScales: number[];
+  expertColors: THREE.Color[];
+}
+
+function clamp01(x: number): number {
+  return x < 0 ? 0 : x > 1 ? 1 : x;
+}
+
+function smoothstep01(edge0: number, edge1: number, x: number): number {
+  const t = clamp01((x - edge0) / Math.max(1e-5, edge1 - edge0));
+  return t * t * (3 - 2 * t);
+}
+
+function easeOutCubic(t: number): number {
+  const inv = 1 - clamp01(t);
+  return 1 - inv * inv * inv;
+}
+
+function easeInOutCubic(t: number): number {
+  const c = clamp01(t);
+  return c < 0.5 ? 4 * c * c * c : 1 - Math.pow(-2 * c + 2, 3) / 2;
+}
+
+function isObjectChainVisible(obj: THREE.Object3D): boolean {
+  let cur: THREE.Object3D | null = obj;
+  while (cur) {
+    if (!cur.visible) return false;
+    cur = cur.parent;
+  }
+  return true;
 }
 
 const THERMAL_STOPS = [
@@ -93,6 +126,7 @@ const FROSTED_SHELF_FRAG = /* glsl */ `
   uniform vec3 uTint;
   uniform float uActiveBoost;
   uniform float uTime;
+  uniform float uFade;
   varying vec2 vUv;
   varying vec3 vWorldPos;
 
@@ -108,6 +142,7 @@ const FROSTED_SHELF_FRAG = /* glsl */ `
   }
 
   void main() {
+    if (uFade <= 0.003) discard;
     // Aspect-corrected rounded box SDF (shelf is 15.4 x 5.2)
     vec2 aspect = vec2(1.48, 0.5);
     vec2 p = (vUv - 0.5) * 2.0 * aspect;
@@ -145,12 +180,12 @@ const FROSTED_SHELF_FRAG = /* glsl */ `
              + reflexCol * rim * (0.28 + 0.22 * uActiveBoost)
              + grain;
 
-    float alpha = (0.14 + fresnel * 0.11 + spec * 0.09 + localReflex * 0.35 + rim * 0.36) * edgeMask;
+    float alpha = (0.14 + fresnel * 0.11 + spec * 0.09 + localReflex * 0.35 + rim * 0.36) * edgeMask * uFade;
     gl_FragColor = vec4(col, clamp(alpha, 0.0, 0.68));
   }
 `;
 
-// 2. Thin Directional Flow Line Shader
+// 2. Thin Directional Flow Line Shader with Smooth Progressive Growth (uDrawProgress) & Fade
 const FLOW_LINE_VERT = /* glsl */ `
   attribute float aProgress;
   varying float vProgress;
@@ -166,54 +201,27 @@ const FLOW_LINE_FRAG = /* glsl */ `
   uniform float uDensity;
   uniform float uBaseAlpha;
   uniform float uPulseAlpha;
+  uniform float uDrawProgress;
+  uniform float uFade;
   uniform vec3 uColorA;
   uniform vec3 uColorB;
   varying float vProgress;
 
   void main() {
+    if (uFade <= 0.003 || vProgress > uDrawProgress) discard;
     vec3 baseCol = mix(uColorA, uColorB, vProgress);
     float phase1 = fract(vProgress * uDensity - uTime * uSpeed);
     float streak1 = smoothstep(0.66, 0.97, phase1) * smoothstep(1.0, 0.96, phase1);
     float phase2 = fract(vProgress * (uDensity * 2.0) - uTime * (uSpeed * 1.35) + 0.42);
     float streak2 = pow(max(0.0, sin(phase2 * 3.14159)), 10.0) * 0.5;
 
-    float alpha = uBaseAlpha + uPulseAlpha * (streak1 + streak2);
-    vec3 finalCol = baseCol + vec3(0.32, 0.35, 0.4) * streak1 * uPulseAlpha;
+    float headBand = smoothstep(max(0.0, uDrawProgress - 0.14), uDrawProgress, vProgress);
+    float headActive = smoothstep(0.01, 0.08, uDrawProgress) * (1.0 - smoothstep(0.95, 1.0, uDrawProgress));
+    float headGlow = headBand * headActive * 0.72;
+
+    float alpha = (uBaseAlpha + uPulseAlpha * (streak1 + streak2) + headGlow) * uFade;
+    vec3 finalCol = baseCol + vec3(0.32, 0.35, 0.4) * (streak1 * uPulseAlpha + headGlow);
     gl_FragColor = vec4(finalCol, clamp(alpha, 0.0, 1.0));
-  }
-`;
-
-// 3. GPU Bezier Stream Particle Shader (exact endpoint landing!)
-const STREAM_PARTICLE_VERT = /* glsl */ `
-  attribute vec3 aP0;
-  attribute vec3 aP1;
-  attribute vec3 aP2;
-  attribute vec3 aColorA;
-  attribute vec3 aColorB;
-  attribute float aOffset;
-  attribute float aSpeed;
-  attribute float aSize;
-  attribute vec3 aJitter;
-
-  uniform float uTime;
-  uniform float uSlowFactor;
-  varying vec3 vColor;
-  varying float vAlpha;
-
-  void main() {
-    float t = fract(aOffset + uTime * aSpeed * uSlowFactor);
-    float inv = 1.0 - t;
-    vec3 bez = inv * inv * aP0 + 2.0 * inv * t * aP1 + t * t * aP2;
-    // Envelope goes strictly to 0.0 at t=0 and t=1 so particles land DEAD-ON node centers!
-    float env = sin(t * 3.14159265);
-    vec3 pos = bez + aJitter * env;
-
-    vColor = mix(aColorA, aColorB, t);
-    vAlpha = smoothstep(0.0, 0.05, t) * smoothstep(1.0, 0.992, t);
-
-    vec4 mvPos = modelViewMatrix * vec4(pos, 1.0);
-    gl_PointSize = aSize * (205.0 / max(1.0, -mvPos.z));
-    gl_Position = projectionMatrix * mvPos;
   }
 `;
 
@@ -250,16 +258,18 @@ const NODE_FRESNEL_FRAG = /* glsl */ `
   uniform float uTime;
   uniform vec3 uColor;
   uniform float uIntensity;
+  uniform float uFade;
   varying vec3 vNormalW;
   varying vec3 vViewDir;
   varying vec3 vLocalPos;
 
   void main() {
+    if (uFade <= 0.003) discard;
     float fresnel = pow(1.0 - abs(dot(normalize(vNormalW), normalize(vViewDir))), 2.1);
     float wave = 0.5 + 0.5 * sin(vLocalPos.y * 14.0 - uTime * 3.2);
     vec3 col = uColor * (0.48 + 0.72 * fresnel + 0.18 * wave) * uIntensity;
-    float alpha = clamp(0.32 + fresnel * 0.68 * uIntensity, 0.14, 0.96);
-    gl_FragColor = vec4(col + vec3(0.24) * fresnel * uIntensity, alpha);
+    float alpha = clamp(0.32 + fresnel * 0.68 * uIntensity, 0.14, 0.96) * uFade;
+    gl_FragColor = vec4((col + vec3(0.24) * fresnel * uIntensity) * uFade, alpha);
   }
 `;
 
@@ -268,6 +278,7 @@ const AMBIENT_DUST_VERT = /* glsl */ `
   attribute float aScale;
   attribute vec3 aColor;
   uniform float uTime;
+  uniform float uFade;
   varying vec3 vColor;
   varying float vAlpha;
 
@@ -276,7 +287,7 @@ const AMBIENT_DUST_VERT = /* glsl */ `
     p.y += sin(uTime * 0.32 + aPhase) * 0.25;
     p.x += cos(uTime * 0.22 + aPhase * 1.3) * 0.2;
     vColor = aColor;
-    vAlpha = 0.14 + 0.16 * sin(uTime * 0.85 + aPhase * 2.0);
+    vAlpha = (0.14 + 0.16 * sin(uTime * 0.85 + aPhase * 2.0)) * uFade;
     vec4 mvPos = modelViewMatrix * vec4(p, 1.0);
     gl_PointSize = aScale * (135.0 / max(1.0, -mvPos.z));
     gl_Position = projectionMatrix * mvPos;
@@ -313,6 +324,7 @@ export class NeuroScene {
   private scaffoldMoeGroup = new THREE.Group();
   private scaffoldSummitGroup = new THREE.Group();
   private tokenGroup = new THREE.Group();
+  private tokenFeederLinesGroup = new THREE.Group();
   private memoryGroup = new THREE.Group();
   private memoryLinesGroup = new THREE.Group();
   private attnLinesGroup = new THREE.Group();
@@ -321,6 +333,7 @@ export class NeuroScene {
   private streamParticlesGroup = new THREE.Group();
   private summitGroup = new THREE.Group();
   private fxGroup = new THREE.Group();
+  private compactBridgeGroup = new THREE.Group();
   // 7 modern LLM mechanism groups (individually toggleable in Слои 3D!)
   private ropeGroup = new THREE.Group();
   private gqaGroup = new THREE.Group();
@@ -331,6 +344,54 @@ export class NeuroScene {
   private ragLinesGroup = new THREE.Group();
   private attributionGroup = new THREE.Group();
   private loopCoreGroup = new THREE.Group();
+
+  // Persistent GPU particle pool & smooth token runway
+  private particlePool!: PersistentParticlePool;
+  private tokenRunway!: PersistentTokenRunway;
+
+  // Dynamic lifecycle, smooth layer growth & collapse state
+  private phase: ScenePhase = 'idle';
+  private towerBuilt = false;
+  private prefillStartTime = 0;
+  private prefillWaveActive = false;
+  private prefillLastCascadeIdx = -1;
+  private prefillLastWaveBucket = -1;
+  private isCollapsed = false;
+  private collapseT = 0;
+  private onCollapseChangeCb?: (collapsed: boolean) => void;
+  private modelSummaryBadge = 'LLM · 3D-поток';
+
+  private gridMesh: THREE.GridHelper | null = null;
+  private spineMaterial: THREE.ShaderMaterial | null = null;
+  private spineDrawProgress = 0;
+  private layerGroups: THREE.Group[] = [];
+  private layerShelvesSubs: THREE.Group[] = [];
+  private layerAttnSubs: THREE.Group[] = [];
+  private layerResidualSubs: THREE.Group[] = [];
+  private layerMoeSubs: THREE.Group[] = [];
+  private layerShaderMats: THREE.ShaderMaterial[][] = [];
+  private layerLabelObjs: LabelObject[][] = [];
+  private layerReveal: number[] = [];
+  private layerTargetReveal: number[] = [];
+  private layerNodeTargets: LayerNodeTargets[] = [];
+
+  private summitShaderMats: THREE.ShaderMaterial[] = [];
+  private summitLabelObjs: LabelObject[] = [];
+  private summitReveal = 0;
+  private summitTargetReveal = 0;
+  private answerReveal = 0;
+  private answerTargetReveal = 0;
+  private answerPendingReveal = false;
+
+  // Compact Prompt <-> Answer bridge visuals
+  private compactBridgeLineMat: THREE.ShaderMaterial | null = null;
+  private compactBridgeCoreMat: THREE.ShaderMaterial | null = null;
+  private compactBridgeCoreMesh: THREE.Mesh | null = null;
+  private compactBridgeLabel: LabelObject | null = null;
+
+  // Active flow lines that animate uDrawProgress 0 -> 1 smoothly
+  private growingFlowMats: Array<{ mat: THREE.ShaderMaterial; speed: number }> = [];
+  private activeStreamsCache: BezierStreamSpec[] = [];
 
   private dustPoints: THREE.Points | null = null;
   private hasAnswerVisible = false;
@@ -370,7 +431,6 @@ export class NeuroScene {
   private expertLabels: LabelObject[][] = [];
 
   private shaderMaterials: THREE.ShaderMaterial[] = [];
-  private streamMaterial: THREE.ShaderMaterial | null = null;
   private dustMaterial: THREE.ShaderMaterial | null = null;
 
   private signalOrb!: THREE.Mesh;
@@ -401,8 +461,12 @@ export class NeuroScene {
   private chosenSpireAnchor = new THREE.Vector3(0, 15.6, 0);
   private chosenFanCtrl = new THREE.Vector3(0, 15.0, 0);
 
-  private desiredTarget = new THREE.Vector3(0, 7.6, 0);
+  private desiredTarget = new THREE.Vector3(-0.3, -0.35, 2.35);
+  private desiredCamPos = new THREE.Vector3(-0.2, 2.5, 22.0);
   private isAnimatingTarget = false;
+  private isAnimatingCamera = false;
+  private userHasMovedCamera = false;
+  private lastAnimTime = 0;
 
   constructor(container: HTMLElement, onSelect: (el: InspectedElement | null) => void) {
     this.container = container;
@@ -416,7 +480,8 @@ export class NeuroScene {
     const h = container.clientHeight || window.innerHeight;
 
     this.camera = new THREE.PerspectiveCamera(41, w / h, 0.1, 190);
-    this.camera.position.set(0.3, 8.9, 30.5);
+    // Start cleanly framed on the PROMPT > platform (calm clean space until prompt is entered!)
+    this.camera.position.set(-0.2, 2.5, 22.0);
 
     this.renderer = new THREE.WebGLRenderer({ antialias: true, powerPreference: 'high-performance' });
     this.renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
@@ -450,10 +515,15 @@ export class NeuroScene {
     this.controls = new OrbitControls(this.camera, this.renderer.domElement);
     this.controls.enableDamping = true;
     this.controls.dampingFactor = 0.065;
-    this.controls.target.set(0, 8.5, 0);
+    this.controls.target.set(-0.3, -0.35, 2.35);
     this.controls.minDistance = 7;
     this.controls.maxDistance = 58;
     this.controls.maxPolarAngle = Math.PI * 0.58;
+    this.controls.addEventListener('start', () => {
+      this.userHasMovedCamera = true;
+      this.isAnimatingCamera = false;
+      this.isAnimatingTarget = false;
+    });
 
     this.scene.add(new THREE.AmbientLight(0x94a3b8, 0.65));
     const dirLight = new THREE.DirectionalLight(0xffffff, 1.1);
@@ -462,6 +532,7 @@ export class NeuroScene {
 
     this.scene.add(this.scaffoldGroup);
     this.scene.add(this.tokenGroup);
+    this.scene.add(this.tokenFeederLinesGroup);
     this.scene.add(this.memoryGroup);
     this.scene.add(this.memoryLinesGroup);
     this.scene.add(this.attnLinesGroup);
@@ -470,6 +541,7 @@ export class NeuroScene {
     this.scene.add(this.streamParticlesGroup);
     this.scene.add(this.summitGroup);
     this.scene.add(this.fxGroup);
+    this.scene.add(this.compactBridgeGroup);
     this.scene.add(this.ropeGroup);
     this.scene.add(this.gqaGroup);
     this.scene.add(this.attnMatrixGroup);
@@ -480,12 +552,279 @@ export class NeuroScene {
     this.scene.add(this.attributionGroup);
     this.scene.add(this.loopCoreGroup);
 
+    this.particlePool = new PersistentParticlePool(2400);
+    this.streamParticlesGroup.add(this.particlePool.points);
+
+    this.tokenRunway = new PersistentTokenRunway(this.tokenGroup, this.tokenFeederLinesGroup, {
+      onRegisterClickable: (obj, el, pos) => this.registerClickable(obj, el, pos),
+      onUnregisterClickable: (obj) => {
+        this.clickableMap.delete(obj);
+      },
+      onSelect: (el, pos) => this.selectAndFocus(el, pos),
+    });
+
     this.buildAmbientDustField();
     this.buildFxNodes();
     this.buildSpatialPromptAndAnswerNodes();
+    this.buildCompactBridge();
     this.configureArchitecture(4, 4, 4);
     this.setupInteraction();
+    this.lastAnimTime = this.clock.getElapsedTime();
     this.animate();
+  }
+
+  public bindCollapseHandler(onChange: (collapsed: boolean) => void): void {
+    this.onCollapseChangeCb = onChange;
+  }
+
+  public getPhase(): ScenePhase {
+    return this.phase;
+  }
+
+  public hasBuiltTower(): boolean {
+    return this.towerBuilt || this.phase === 'prefill' || this.phase === 'active';
+  }
+
+  public getCollapsedMode(): boolean {
+    return this.isCollapsed;
+  }
+
+  public setModelSummaryBadge(text: string): void {
+    this.modelSummaryBadge = text;
+    if (this.compactBridgeLabel) {
+      const cap = this.compactBridgeLabel.element.querySelector('.bridge-meta');
+      if (cap) cap.textContent = text;
+    }
+  }
+
+  public setCollapsedMode(collapsed: boolean, animateCamera = true): void {
+    if (this.isCollapsed === collapsed) return;
+    this.isCollapsed = collapsed;
+    this.clearSelection(false);
+    this.syncPoolWithBridgeStreams();
+    if (animateCamera) {
+      this.userHasMovedCamera = false;
+      this.frameCameraForCurrentState();
+    }
+    this.onCollapseChangeCb?.(collapsed);
+  }
+
+  public resetToIdle(clearTokens = true): void {
+    this.phase = 'idle';
+    this.towerBuilt = false;
+    this.prefillWaveActive = false;
+    this.prefillLastCascadeIdx = -1;
+    this.prefillLastWaveBucket = -1;
+    this.isCollapsed = false;
+    this.hasAnswerVisible = false;
+    this.answerPendingReveal = false;
+    this.answerTargetReveal = 0;
+    this.summitTargetReveal = 0;
+    for (let i = 0; i < this.layerTargetReveal.length; i++) {
+      this.layerTargetReveal[i] = 0;
+    }
+    this.activeStreamsCache = [];
+    this.particlePool.retireAll();
+    if (clearTokens) {
+      this.tokenRunway.retireAll();
+    }
+    this.clearGroupDeep(this.dynamicLinesGroup);
+    this.clearGroupDeep(this.memoryLinesGroup);
+    this.clearGroupDeep(this.attnLinesGroup);
+    this.clearGroupDeep(this.moeLinesGroup);
+    this.clearGroupDeep(this.summitGroup);
+    this.clearGroupDeep(this.ropeGroup);
+    this.clearGroupDeep(this.gqaGroup);
+    this.clearGroupDeep(this.attnMatrixGroup);
+    this.clearGroupDeep(this.expertAtlasGroup);
+    this.clearGroupDeep(this.samplingPlaneGroup);
+    this.clearGroupDeep(this.ragLinesGroup);
+    this.clearGroupDeep(this.attributionGroup);
+    this.clearGroupDeep(this.loopCoreGroup);
+    this.userHasMovedCamera = false;
+    this.frameCameraForCurrentState();
+    this.onCollapseChangeCb?.(false);
+  }
+
+  public setIdleIfNoConversation(): void {
+    if (this.towerBuilt || this.phase === 'prefill' || this.phase === 'active') return;
+    this.phase = 'idle';
+    this.tokenRunway.retireAll();
+    this.activeStreamsCache = [];
+    this.particlePool.retireAll();
+    if (!this.userHasMovedCamera) {
+      this.frameCameraForCurrentState();
+    }
+  }
+
+  public ensureExpandedForTraining(): void {
+    this.phase = 'active';
+    this.towerBuilt = true;
+    this.prefillWaveActive = false;
+    if (this.isCollapsed) {
+      this.isCollapsed = false;
+      this.onCollapseChangeCb?.(false);
+    }
+    for (let i = 0; i < this.layerTargetReveal.length; i++) {
+      this.layerTargetReveal[i] = 1;
+    }
+    this.summitTargetReveal = 1;
+    if (!this.userHasMovedCamera) {
+      this.frameCameraForCurrentState();
+    }
+  }
+
+  public beginPrefillPhase(tokTrace?: TokenizationTrace): void {
+    this.phase = 'prefill';
+    this.prefillStartTime = this.clock.getElapsedTime();
+    this.prefillLastCascadeIdx = -1;
+    this.prefillLastWaveBucket = -1;
+
+    if (tokTrace && tokTrace.tokens.length > 0) {
+      this.syncTokenNodesFromTrace(tokTrace);
+    }
+
+    if (this.towerBuilt) {
+      // Existing structure stays intact — run a smooth luminous prefill wave from bottom to top!
+      this.prefillWaveActive = true;
+      for (let i = 0; i < this.layerTargetReveal.length; i++) {
+        this.layerTargetReveal[i] = 1;
+      }
+      this.summitTargetReveal = 1;
+      if (this.hasAnswerVisible) {
+        this.answerTargetReveal = 1;
+      }
+    } else {
+      // First prompt: layers L1 -> LN -> LM Head grow sequentially right during GPU prefill!
+      this.prefillWaveActive = false;
+      for (let i = 0; i < this.layerTargetReveal.length; i++) {
+        this.layerTargetReveal[i] = 0;
+      }
+      this.summitTargetReveal = 0;
+      this.answerTargetReveal = 0;
+    }
+
+    this.pushPrefillStreams(this.towerBuilt ? this.nLayers : 0, 0);
+    if (!this.userHasMovedCamera) {
+      this.frameCameraForCurrentState();
+    }
+  }
+
+  private frameCameraForCurrentState(): void {
+    if (this.isCollapsed && this.hasBuiltTower()) {
+      this.desiredTarget.set(-0.2, 1.05, 2.2);
+      this.desiredCamPos.set(-0.1, 3.1, 22.8);
+    } else if (this.phase === 'idle' || (this.phase === 'tokenizing' && !this.towerBuilt)) {
+      this.desiredTarget.set(-0.3, this.phase === 'tokenizing' ? -0.05 : -0.35, 2.3);
+      this.desiredCamPos.set(
+        -0.2,
+        this.phase === 'tokenizing' ? 2.95 : 2.5,
+        this.phase === 'tokenizing' ? 24.0 : 22.0,
+      );
+    } else {
+      const midY = (this.summitY + 2.8) * 0.48;
+      this.desiredTarget.set(0, midY, 0);
+      this.desiredCamPos.set(0.3, midY + 0.6, 30.5 + (this.nLayers > 4 ? 5.5 : 0));
+    }
+    this.isAnimatingTarget = true;
+    this.isAnimatingCamera = true;
+  }
+
+  private buildCompactBridge(): void {
+    this.clearGroupDeep(this.compactBridgeGroup);
+    const p0 = new THREE.Vector3(-0.35, -0.58, 2.58);
+    const p1 = new THREE.Vector3(-0.15, 1.25, 2.45);
+    const p2 = new THREE.Vector3(0.0, 2.95, 1.85);
+    const pts = new THREE.QuadraticBezierCurve3(p0, p1, p2).getPoints(28);
+    const line = this.createFlowLine(pts, new THREE.Color(0x38bdf8), new THREE.Color(0xf59e0b), {
+      speed: 0.72,
+      density: 2.0,
+      baseAlpha: 0.28,
+      pulseAlpha: 0.78,
+      startProgress: 1.0,
+    });
+    this.compactBridgeLineMat = line.material as THREE.ShaderMaterial;
+    this.compactBridgeLineMat.uniforms.uFade.value = 0;
+    this.compactBridgeGroup.add(line);
+
+    const coreMat = this.makeFresnelMaterial(new THREE.Color(0x38bdf8), 1.05);
+    coreMat.uniforms.uFade.value = 0;
+    this.compactBridgeCoreMat = coreMat;
+    const core = new THREE.Mesh(new THREE.OctahedronGeometry(0.24, 1), coreMat);
+    core.position.set(-0.15, 1.2, 2.36);
+    this.compactBridgeCoreMesh = core;
+    this.compactBridgeGroup.add(core);
+
+    const pillHtml = `
+      <div class="bridge-expand-pill" title="Нажмите, чтобы развернуть все слои и потоки 3D">
+        <span class="bridge-dot"></span>
+        <span class="bridge-meta">${this.modelSummaryBadge}</span>
+        <span class="bridge-cta">Развернуть ↕</span>
+      </div>
+    `;
+    const lbl = this.createHtmlLabel(pillHtml, '', () => {
+      this.setCollapsedMode(false, true);
+    });
+    lbl.position.set(-0.15, 1.2, 2.38);
+    lbl.element.style.opacity = '0';
+    lbl.element.style.pointerEvents = 'none';
+    this.compactBridgeLabel = lbl;
+    this.compactBridgeGroup.add(lbl);
+    this.compactBridgeGroup.visible = false;
+  }
+
+  private buildBridgeStreams(): BezierStreamSpec[] {
+    const p0 = new THREE.Vector3(-0.35, -0.58, 2.58);
+    const p1 = new THREE.Vector3(-0.15, 1.25, 2.45);
+    const p2 = new THREE.Vector3(0.0, 2.95, 1.85);
+    return [
+      {
+        key: 'compact:bridge:main',
+        p0,
+        p1,
+        p2,
+        colorA: new THREE.Color(0x38bdf8),
+        colorB: new THREE.Color(0xf59e0b),
+        count: 58,
+        speed: 0.56,
+        size: 1.95,
+        spread: 0.14,
+        isBridge: true,
+      },
+      {
+        key: 'compact:bridge:left',
+        p0: new THREE.Vector3(-1.45, -0.58, 2.58),
+        p1: new THREE.Vector3(-0.85, 1.2, 2.48),
+        p2: new THREE.Vector3(-0.55, 2.95, 1.88),
+        colorA: new THREE.Color(0x2563eb),
+        colorB: new THREE.Color(0x2dd4bf),
+        count: 32,
+        speed: 0.48,
+        size: 1.65,
+        spread: 0.1,
+        isBridge: true,
+      },
+      {
+        key: 'compact:bridge:right',
+        p0: new THREE.Vector3(0.85, -0.58, 2.58),
+        p1: new THREE.Vector3(0.55, 1.2, 2.48),
+        p2: new THREE.Vector3(0.55, 2.95, 1.88),
+        colorA: new THREE.Color(0x2dd4bf),
+        colorB: new THREE.Color(0xf97316),
+        count: 32,
+        speed: 0.52,
+        size: 1.65,
+        spread: 0.1,
+        isBridge: true,
+      },
+    ];
+  }
+
+  private syncPoolWithBridgeStreams(): void {
+    const combined = this.isCollapsed
+      ? [...this.activeStreamsCache, ...this.buildBridgeStreams()]
+      : [...this.activeStreamsCache];
+    this.particlePool.setStreams(combined);
   }
 
   public bindPromptHandlers(
@@ -530,6 +869,7 @@ export class NeuroScene {
   private applyVisibility(): void {
     const v = this.vis;
     this.tokenGroup.visible = v.tokens;
+    this.tokenFeederLinesGroup.visible = v.tokens;
     this.memoryGroup.visible = v.memory;
     this.memoryLinesGroup.visible = v.memory;
     this.scaffoldShelvesGroup.visible = v.shelves;
@@ -542,6 +882,13 @@ export class NeuroScene {
     this.summitGroup.visible = v.summit;
     this.streamParticlesGroup.visible = v.particles;
     if (this.dustPoints) this.dustPoints.visible = v.particles;
+
+    for (let l = 0; l < this.layerGroups.length; l++) {
+      if (this.layerShelvesSubs[l]) this.layerShelvesSubs[l].visible = v.shelves;
+      if (this.layerAttnSubs[l]) this.layerAttnSubs[l].visible = v.attention;
+      if (this.layerResidualSubs[l]) this.layerResidualSubs[l].visible = v.residual;
+      if (this.layerMoeSubs[l]) this.layerMoeSubs[l].visible = v.moe;
+    }
 
     // 7 modern LLM mechanism groups
     this.ropeGroup.visible = v.rope;
@@ -559,7 +906,7 @@ export class NeuroScene {
       this.promptPlateMesh.visible = v.promptAnswer;
     }
     if (this.answer3DObj && this.answerPlateMesh) {
-      const showAns = v.promptAnswer && this.hasAnswerVisible;
+      const showAns = v.promptAnswer && this.hasAnswerVisible && this.answerReveal > 0.01;
       this.answer3DObj.visible = showAns;
       this.answerPlateMesh.visible = showAns;
     }
@@ -580,10 +927,21 @@ export class NeuroScene {
   }): void {
     const show = opts.visible ?? true;
     this.hasAnswerVisible = show;
-    const effShow = show && this.vis.promptAnswer;
-    this.answer3DObj.visible = effShow;
-    this.answerPlateMesh.visible = effShow;
-    if (!show) return;
+    if (!show) {
+      this.answerPendingReveal = false;
+      this.answerTargetReveal = 0;
+      return;
+    }
+
+    // During initial first-time tower growth, let the answer emerge smoothly once the summit begins appearing
+    // (or immediately once real tokens arrive or when the tower is already built!)
+    const hasTokens = opts.tokens.length > 0 || Boolean(opts.fullAnswer);
+    if (this.towerBuilt || hasTokens || this.summitReveal > 0.35 || this.isCollapsed) {
+      this.answerTargetReveal = 1;
+      this.answerPendingReveal = false;
+    } else {
+      this.answerPendingReveal = true;
+    }
 
     const wrap = this.answerNodeDiv;
     wrap.className = `scene-answer-node ${opts.isFault ? 'fault' : ''}`;
@@ -641,6 +999,7 @@ export class NeuroScene {
         uTint: { value: new THREE.Color(0x2563eb) },
         uActiveBoost: { value: 0.85 },
         uTime: { value: 0 },
+        uFade: { value: 1.0 },
       },
       transparent: true,
       depthWrite: false,
@@ -716,6 +1075,7 @@ export class NeuroScene {
         uTint: { value: new THREE.Color(0xf59e0b) },
         uActiveBoost: { value: 0.9 },
         uTime: { value: 0 },
+        uFade: { value: 0.0 },
       },
       transparent: true,
       depthWrite: false,
@@ -742,9 +1102,6 @@ export class NeuroScene {
 
   public setSlowMotion(enabled: boolean): void {
     this.slowMotion = enabled;
-    if (this.streamMaterial) {
-      this.streamMaterial.uniforms.uSlowFactor.value = enabled ? 0.26 : 1.0;
-    }
     this.signalOrb.visible = enabled;
     this.signalHalo.visible = enabled;
     this.slowMoLabel.element.style.opacity = enabled ? '1' : '0';
@@ -795,6 +1152,38 @@ export class NeuroScene {
     this.lensLabels = [];
     this.expertLabels = [];
     this.shaderMaterials = [];
+    this.growingFlowMats = [];
+    this.layerGroups = [];
+    this.layerShelvesSubs = [];
+    this.layerAttnSubs = [];
+    this.layerResidualSubs = [];
+    this.layerMoeSubs = [];
+    this.layerShaderMats = [];
+    this.layerLabelObjs = [];
+    this.summitShaderMats = [];
+    this.summitLabelObjs = [];
+
+    const initialReveal = this.towerBuilt ? 1 : 0;
+    this.layerReveal = Array.from({ length: nLayers }, () => initialReveal);
+    this.layerTargetReveal = Array.from({ length: nLayers }, () => initialReveal);
+    this.summitReveal = initialReveal;
+    this.summitTargetReveal = initialReveal;
+    this.spineDrawProgress = initialReveal;
+    this.layerNodeTargets = Array.from({ length: nLayers }, (_, l) => {
+      const col = getThermalColor((l + 1) / (nLayers + 1));
+      return {
+        shelfBoost: 0.25,
+        resIntensity: 0.45,
+        resColor: col.clone(),
+        routerIntensity: 0.45,
+        routerColor: col.clone(),
+        headIntensities: Array.from({ length: nHeads }, () => 0.4),
+        headColors: Array.from({ length: nHeads }, () => col.clone()),
+        expertIntensities: Array.from({ length: nExperts }, () => 0.25),
+        expertScales: Array.from({ length: nExperts }, () => 0.78),
+        expertColors: Array.from({ length: nExperts }, () => col.clone()),
+      };
+    });
 
     this.buildArchitectureScaffold();
     if (this.isLoopedArch) {
@@ -834,7 +1223,7 @@ export class NeuroScene {
     this.dustMaterial = new THREE.ShaderMaterial({
       vertexShader: AMBIENT_DUST_VERT,
       fragmentShader: STREAM_PARTICLE_FRAG,
-      uniforms: { uTime: { value: 0 } },
+      uniforms: { uTime: { value: 0 }, uFade: { value: 0.28 } },
       transparent: true,
       depthWrite: false,
       blending: THREE.AdditiveBlending,
@@ -853,6 +1242,7 @@ export class NeuroScene {
         uTime: { value: 0 },
         uColor: { value: new THREE.Color(0xfef08a) },
         uIntensity: { value: 1.4 },
+        uFade: { value: 1.0 },
       },
       transparent: true,
       depthWrite: false,
@@ -899,6 +1289,7 @@ export class NeuroScene {
         uTime: { value: 0 },
         uColor: { value: color.clone() },
         uIntensity: { value: intensity },
+        uFade: { value: 1.0 },
       },
       transparent: true,
       depthWrite: false,
@@ -916,6 +1307,7 @@ export class NeuroScene {
         uTint: { value: tint.clone() },
         uActiveBoost: { value: 0.3 },
         uTime: { value: 0 },
+        uFade: { value: 1.0 },
       },
       transparent: true,
       depthWrite: false,
@@ -930,7 +1322,14 @@ export class NeuroScene {
     points: THREE.Vector3[],
     colorA: THREE.Color,
     colorB: THREE.Color,
-    opts?: { speed?: number; density?: number; baseAlpha?: number; pulseAlpha?: number },
+    opts?: {
+      speed?: number;
+      density?: number;
+      baseAlpha?: number;
+      pulseAlpha?: number;
+      startProgress?: number;
+      drawSpeed?: number;
+    },
   ): THREE.Line {
     const geo = new THREE.BufferGeometry().setFromPoints(points);
     const n = points.length;
@@ -938,15 +1337,18 @@ export class NeuroScene {
     for (let i = 0; i < n; i++) prog[i] = n > 1 ? i / (n - 1) : 0;
     geo.setAttribute('aProgress', new THREE.BufferAttribute(prog, 1));
 
+    const startProg = opts?.startProgress ?? 0.32;
     const mat = new THREE.ShaderMaterial({
       vertexShader: FLOW_LINE_VERT,
       fragmentShader: FLOW_LINE_FRAG,
       uniforms: {
-        uTime: { value: 0 },
+        uTime: { value: this.clock.getElapsedTime() },
         uSpeed: { value: opts?.speed ?? 0.9 },
         uDensity: { value: opts?.density ?? 2.0 },
         uBaseAlpha: { value: opts?.baseAlpha ?? 0.22 },
         uPulseAlpha: { value: opts?.pulseAlpha ?? 0.72 },
+        uDrawProgress: { value: startProg },
+        uFade: { value: 1.0 },
         uColorA: { value: colorA.clone() },
         uColorB: { value: colorB.clone() },
       },
@@ -955,76 +1357,15 @@ export class NeuroScene {
       blending: THREE.AdditiveBlending,
     });
     this.shaderMaterials.push(mat);
+    if (startProg < 0.999) {
+      this.growingFlowMats.push({ mat, speed: opts?.drawSpeed ?? 2.6 });
+    }
     return new THREE.Line(geo, mat);
   }
 
   private buildBezierStreamParticles(streams: BezierStreamSpec[]): void {
-    this.clearGroupDeep(this.streamParticlesGroup);
-    const total = streams.reduce((acc, s) => acc + s.count, 0);
-    if (total === 0) return;
-
-    const aP0 = new Float32Array(total * 3);
-    const aP1 = new Float32Array(total * 3);
-    const aP2 = new Float32Array(total * 3);
-    const aColA = new Float32Array(total * 3);
-    const aColB = new Float32Array(total * 3);
-    const aOffset = new Float32Array(total);
-    const aSpeed = new Float32Array(total);
-    const aSize = new Float32Array(total);
-    const aJitter = new Float32Array(total * 3);
-    const dummyPos = new Float32Array(total * 3);
-
-    let cursor = 0;
-    for (const s of streams) {
-      const spread = s.spread ?? 0.06;
-      for (let i = 0; i < s.count; i++) {
-        const i3 = cursor * 3;
-        aP0[i3] = s.p0.x; aP0[i3 + 1] = s.p0.y; aP0[i3 + 2] = s.p0.z;
-        aP1[i3] = s.p1.x; aP1[i3 + 1] = s.p1.y; aP1[i3 + 2] = s.p1.z;
-        aP2[i3] = s.p2.x; aP2[i3 + 1] = s.p2.y; aP2[i3 + 2] = s.p2.z;
-
-        aColA[i3] = s.colorA.r; aColA[i3 + 1] = s.colorA.g; aColA[i3 + 2] = s.colorA.b;
-        aColB[i3] = s.colorB.r; aColB[i3 + 1] = s.colorB.g; aColB[i3 + 2] = s.colorB.b;
-
-        aOffset[cursor] = i / s.count + Math.random() * (0.8 / s.count);
-        aSpeed[cursor] = s.speed * (0.9 + Math.random() * 0.2);
-        aSize[cursor] = s.size * (0.8 + Math.random() * 0.45);
-
-        aJitter[i3] = (Math.random() - 0.5) * spread;
-        aJitter[i3 + 1] = (Math.random() - 0.5) * spread;
-        aJitter[i3 + 2] = (Math.random() - 0.5) * spread;
-        cursor++;
-      }
-    }
-
-    const geo = new THREE.BufferGeometry();
-    geo.setAttribute('position', new THREE.BufferAttribute(dummyPos, 3));
-    geo.setAttribute('aP0', new THREE.BufferAttribute(aP0, 3));
-    geo.setAttribute('aP1', new THREE.BufferAttribute(aP1, 3));
-    geo.setAttribute('aP2', new THREE.BufferAttribute(aP2, 3));
-    geo.setAttribute('aColorA', new THREE.BufferAttribute(aColA, 3));
-    geo.setAttribute('aColorB', new THREE.BufferAttribute(aColB, 3));
-    geo.setAttribute('aOffset', new THREE.BufferAttribute(aOffset, 1));
-    geo.setAttribute('aSpeed', new THREE.BufferAttribute(aSpeed, 1));
-    geo.setAttribute('aSize', new THREE.BufferAttribute(aSize, 1));
-    geo.setAttribute('aJitter', new THREE.BufferAttribute(aJitter, 3));
-    geo.boundingSphere = new THREE.Sphere(new THREE.Vector3(0, 8, 0), 45);
-
-    this.streamMaterial = new THREE.ShaderMaterial({
-      vertexShader: STREAM_PARTICLE_VERT,
-      fragmentShader: STREAM_PARTICLE_FRAG,
-      uniforms: {
-        uTime: { value: this.clock.getElapsedTime() },
-        uSlowFactor: { value: this.slowMotion ? 0.26 : 1.0 },
-      },
-      transparent: true,
-      depthWrite: false,
-      blending: THREE.AdditiveBlending,
-    });
-
-    const pts = new THREE.Points(geo, this.streamMaterial);
-    pts.frustumCulled = false;
-    this.streamParticlesGroup.add(pts);
+    this.activeStreamsCache = streams;
+    this.syncPoolWithBridgeStreams();
   }
 
   private registerClickable(
@@ -1098,6 +1439,10 @@ export class NeuroScene {
 
     const grid = new THREE.GridHelper(34, 34, 0x111a2e, 0x090f1d);
     grid.position.y = -0.22;
+    const gridMat = grid.material as THREE.Material;
+    gridMat.transparent = true;
+    gridMat.opacity = this.towerBuilt ? 0.72 : 0.24;
+    this.gridMesh = grid;
     this.scaffoldGroup.add(grid);
 
     // Central Residual Spine terminating cleanly at LM Head Distributor Node
@@ -1111,8 +1456,19 @@ export class NeuroScene {
       spinePts,
       getThermalColor(0.05),
       getThermalColor(0.96),
-      { speed: 0.65, density: 3.0, baseAlpha: 0.36, pulseAlpha: 0.58 },
+      {
+        speed: 0.65,
+        density: 3.0,
+        baseAlpha: 0.36,
+        pulseAlpha: 0.58,
+        startProgress: this.towerBuilt ? 1.0 : 0.0,
+      },
     );
+    this.spineMaterial = spineLine.material as THREE.ShaderMaterial;
+    // Spine draw progress is driven explicitly by layer growth/reveal in animate(), so remove from generic auto-grow list
+    this.growingFlowMats = this.growingFlowMats.filter((item) => item.mat !== this.spineMaterial);
+    this.spineMaterial.uniforms.uDrawProgress.value = this.towerBuilt ? 1.0 : 0.0;
+    this.spineMaterial.uniforms.uFade.value = this.towerBuilt ? 1.0 : 0.0;
     this.scaffoldResidualGroup.add(spineLine);
 
     const spineHit = new THREE.Mesh(
@@ -1129,6 +1485,8 @@ export class NeuroScene {
 
     // Summit LM Head Distributor Prism at exact top of Residual Spine
     const lmMat = this.makeFresnelMaterial(getThermalColor(0.98), 1.25);
+    lmMat.uniforms.uFade.value = this.summitReveal;
+    this.summitShaderMats.push(lmMat);
     const lmMesh = new THREE.Mesh(new THREE.OctahedronGeometry(0.22, 0), lmMat);
     lmMesh.position.copy(this.lmHeadPos);
     this.scaffoldSummitGroup.add(lmMesh);
@@ -1139,8 +1497,12 @@ export class NeuroScene {
     );
     const lmLbl = this.createTextLabel('LM Head', 'txt-sub');
     lmLbl.element.style.color = '#fb7185';
+    lmLbl.element.dataset.baseOpacity = '0.92';
+    lmLbl.element.style.opacity = String(this.summitReveal * 0.92);
     lmLbl.position.set(0.72, this.lmHeadPos.y - 0.05, 0);
     this.scaffoldSummitGroup.add(lmLbl);
+    this.summitLabelObjs.push(lmLbl);
+    this.scaffoldSummitGroup.visible = this.summitReveal > 0.01 && this.vis.summit;
 
     // Frosted Glass Shelf geometry shared per layer
     const shelfGeo = new THREE.PlaneGeometry(15.4, 5.2);
@@ -1150,37 +1512,70 @@ export class NeuroScene {
       const tNorm = (l + 1) / (this.nLayers + 1);
       const layerCol = getThermalColor(tNorm);
       const layerHex = `#${layerCol.getHexString()}`;
+      const initFade = this.layerReveal[l] ?? 0;
+
+      const layerRoot = new THREE.Group();
+      const shelvesSub = new THREE.Group();
+      const attnSub = new THREE.Group();
+      const residualSub = new THREE.Group();
+      const moeSub = new THREE.Group();
+      layerRoot.add(shelvesSub, attnSub, residualSub, moeSub);
+      layerRoot.visible = initFade > 0.005;
+      this.scaffoldGroup.add(layerRoot);
+
+      this.layerGroups.push(layerRoot);
+      this.layerShelvesSubs.push(shelvesSub);
+      this.layerAttnSubs.push(attnSub);
+      this.layerResidualSubs.push(residualSub);
+      this.layerMoeSubs.push(moeSub);
+
+      const matsForLayer: THREE.ShaderMaterial[] = [];
+      const labelsForLayer: LabelObject[] = [];
+      this.layerShaderMats.push(matsForLayer);
+      this.layerLabelObjs.push(labelsForLayer);
+
+      const trackMat = (m: THREE.ShaderMaterial): THREE.ShaderMaterial => {
+        m.uniforms.uFade.value = initFade;
+        matsForLayer.push(m);
+        return m;
+      };
+      const trackLbl = (lbl: LabelObject, baseOp = 0.9): LabelObject => {
+        lbl.element.dataset.baseOpacity = String(baseOp);
+        lbl.element.style.opacity = String(baseOp * initFade);
+        labelsForLayer.push(lbl);
+        return lbl;
+      };
 
       // Frosted Matte Glass Shelf with subtle specular reflex
-      const shelfMat = this.makeFrostedShelfMaterial(layerCol);
+      const shelfMat = trackMat(this.makeFrostedShelfMaterial(layerCol));
       const shelf = new THREE.Mesh(shelfGeo, shelfMat);
       shelf.rotation.x = -Math.PI / 2;
       shelf.position.set(0, y - 0.28, 0);
-      this.scaffoldShelvesGroup.add(shelf);
+      shelvesSub.add(shelf);
 
-      const layerLbl = this.createTextLabel(`L${l + 1}`, 'txt-layer');
+      const layerLbl = trackLbl(this.createTextLabel(`L${l + 1}`, 'txt-layer'), 0.95);
       layerLbl.element.style.color = layerHex;
       layerLbl.position.set(-7.15, y - 0.12, 2.25);
-      this.scaffoldShelvesGroup.add(layerLbl);
+      shelvesSub.add(layerLbl);
       this.layerLabels.push(layerLbl);
 
       // 1) Multi-Head Self-Attention Array (staggered in X & Z with exact W_O collector!)
       const woPos = new THREE.Vector3(-2.15, y, 0);
       const woMesh = new THREE.Mesh(
         new THREE.OctahedronGeometry(0.13, 0),
-        this.makeFresnelMaterial(layerCol, 0.9),
+        trackMat(this.makeFresnelMaterial(layerCol, 0.9)),
       );
       woMesh.position.copy(woPos);
-      this.scaffoldAttnGroup.add(woMesh);
+      attnSub.add(woMesh);
       this.attnOutCollectors.push(woMesh);
 
       const headRow: THREE.Mesh[] = [];
       for (let h = 0; h < this.nHeads; h++) {
         const hPos = this.getHeadPosition(l, h);
-        const hMat = this.makeFresnelMaterial(layerCol, 0.85);
+        const hMat = trackMat(this.makeFresnelMaterial(layerCol, 0.85));
         const hMesh = new THREE.Mesh(new THREE.OctahedronGeometry(0.2, 0), hMat);
         hMesh.position.copy(hPos);
-        this.scaffoldAttnGroup.add(hMesh);
+        attnSub.add(hMesh);
         this.registerClickable(
           hMesh,
           {
@@ -1193,19 +1588,22 @@ export class NeuroScene {
         headRow.push(hMesh);
 
         // Individual H1..H4 micro-label right above each head
-        const hTag = this.createTextLabel(`H${h + 1}`, 'txt-head-id', () => {
-          this.selectAndFocus(
-            {
-              kind: 'attention',
-              layerIdx: l,
-              label: `Слой ${l + 1} · Голова внимания H${h + 1}`,
-            },
-            hPos,
-          );
-        });
+        const hTag = trackLbl(
+          this.createTextLabel(`H${h + 1}`, 'txt-head-id', () => {
+            this.selectAndFocus(
+              {
+                kind: 'attention',
+                layerIdx: l,
+                label: `Слой ${l + 1} · Голова внимания H${h + 1}`,
+              },
+              hPos,
+            );
+          }),
+          0.88,
+        );
         hTag.element.style.color = layerHex;
         hTag.position.set(hPos.x, hPos.y + 0.34, hPos.z);
-        this.scaffoldAttnGroup.add(hTag);
+        attnSub.add(hTag);
 
         // Exact curved output filament from THIS Head's center -> W_O Collector (-2.15, y, 0)!
         const midOut = new THREE.Vector3((hPos.x + woPos.x) * 0.5, y + 0.06, hPos.z * 0.45);
@@ -1213,9 +1611,10 @@ export class NeuroScene {
           new THREE.QuadraticBezierCurve3(hPos, midOut, woPos).getPoints(16),
           layerCol,
           layerCol,
-          { speed: 1.05, density: 1.8, baseAlpha: 0.22, pulseAlpha: 0.58 },
+          { speed: 1.05, density: 1.8, baseAlpha: 0.22, pulseAlpha: 0.58, startProgress: 1.0 },
         );
-        this.scaffoldAttnGroup.add(headToWo);
+        trackMat(headToWo.material as THREE.ShaderMaterial);
+        attnSub.add(headToWo);
       }
       this.attnHeadMeshes.push(headRow);
 
@@ -1224,25 +1623,29 @@ export class NeuroScene {
         [woPos, new THREE.Vector3(0, y, 0)],
         layerCol,
         layerCol,
-        { speed: 1.15, density: 1.8, baseAlpha: 0.32, pulseAlpha: 0.72 },
+        { speed: 1.15, density: 1.8, baseAlpha: 0.32, pulseAlpha: 0.72, startProgress: 1.0 },
       );
-      this.scaffoldAttnGroup.add(woToSpine);
+      trackMat(woToSpine.material as THREE.ShaderMaterial);
+      attnSub.add(woToSpine);
 
-      const attnTitle = this.createTextLabel(`Self-Attention · W_O`, 'txt-sub', () => {
-        this.selectAndFocus(
-          { kind: 'attention', layerIdx: l, label: `Слой ${l + 1} · Multi-Head Attention` },
-          new THREE.Vector3(-4.2, y, 0),
-        );
-      });
+      const attnTitle = trackLbl(
+        this.createTextLabel(`Self-Attention · W_O`, 'txt-sub', () => {
+          this.selectAndFocus(
+            { kind: 'attention', layerIdx: l, label: `Слой ${l + 1} · Multi-Head Attention` },
+            new THREE.Vector3(-4.2, y, 0),
+          );
+        }),
+        0.78,
+      );
       attnTitle.element.style.color = layerHex;
       attnTitle.position.set(-3.8, y + 0.62, 0);
-      this.scaffoldAttnGroup.add(attnTitle);
+      attnSub.add(attnTitle);
 
       // 2) Residual State Sphere (0, y, 0) + Logit Lens Label
-      const resMat = this.makeFresnelMaterial(layerCol, 1.15);
+      const resMat = trackMat(this.makeFresnelMaterial(layerCol, 1.15));
       const resNode = new THREE.Mesh(new THREE.SphereGeometry(0.23, 24, 24), resMat);
       resNode.position.set(0, y, 0);
-      this.scaffoldResidualGroup.add(resNode);
+      residualSub.add(resNode);
       this.registerClickable(
         resNode,
         {
@@ -1266,24 +1669,27 @@ export class NeuroScene {
       );
       fRing.rotation.x = Math.PI / 2;
       fRing.position.set(0, y, 0);
-      this.scaffoldResidualGroup.add(fRing);
+      residualSub.add(fRing);
       this.faultRings.push(fRing);
 
-      const lensTxt = this.createTextLabel('', 'txt-lens', () => {
-        this.selectAndFocus(
-          { kind: 'logit_lens', layerIdx: l, label: `Слой ${l + 1} · Рентген токена` },
-          new THREE.Vector3(0, y, 0),
-        );
-      });
+      const lensTxt = trackLbl(
+        this.createTextLabel('', 'txt-lens', () => {
+          this.selectAndFocus(
+            { kind: 'logit_lens', layerIdx: l, label: `Слой ${l + 1} · Рентген токена` },
+            new THREE.Vector3(0, y, 0),
+          );
+        }),
+        0.0,
+      );
       lensTxt.position.set(0, y + 0.5, 0.25);
-      this.scaffoldResidualGroup.add(lensTxt);
+      residualSub.add(lensTxt);
       this.lensLabels.push(lensTxt);
 
       // 3) MoE Router Diamond (2.25, y, 0)
-      const routerMat = this.makeFresnelMaterial(layerCol, 1.15);
+      const routerMat = trackMat(this.makeFresnelMaterial(layerCol, 1.15));
       const routerMesh = new THREE.Mesh(new THREE.OctahedronGeometry(0.26, 0), routerMat);
       routerMesh.position.set(2.25, y, 0);
-      this.scaffoldMoeGroup.add(routerMesh);
+      moeSub.add(routerMesh);
       this.registerClickable(
         routerMesh,
         { kind: 'router', layerIdx: l, label: `Слой ${l + 1} · Маршрутизатор MoE` },
@@ -1291,14 +1697,14 @@ export class NeuroScene {
       );
       this.routerMeshes.push(routerMesh);
 
-      this.scaffoldMoeGroup.add(
-        this.createFlowLine(
-          [new THREE.Vector3(0, y, 0), new THREE.Vector3(2.25, y, 0)],
-          layerCol,
-          layerCol,
-          { speed: 1.1, density: 1.8, baseAlpha: 0.3, pulseAlpha: 0.68 },
-        ),
+      const resToRouter = this.createFlowLine(
+        [new THREE.Vector3(0, y, 0), new THREE.Vector3(2.25, y, 0)],
+        layerCol,
+        layerCol,
+        { speed: 1.1, density: 1.8, baseAlpha: 0.3, pulseAlpha: 0.68, startProgress: 1.0 },
       );
+      trackMat(resToRouter.material as THREE.ShaderMaterial);
+      moeSub.add(resToRouter);
 
       // 4) Sparse MoE Experts (pure glowing Fresnel cores — wireframe cube appears only on click selection!)
       const coreRow: THREE.Mesh[] = [];
@@ -1312,15 +1718,15 @@ export class NeuroScene {
 
         const core = new THREE.Mesh(
           new THREE.OctahedronGeometry(0.18, 1),
-          this.makeFresnelMaterial(layerCol, 0.45),
+          trackMat(this.makeFresnelMaterial(layerCol, 0.45)),
         );
         core.position.set(ex, y, ez);
-        this.scaffoldMoeGroup.add(core);
+        moeSub.add(core);
         coreRow.push(core);
 
         const hitMesh = new THREE.Mesh(boxGeo, new THREE.MeshBasicMaterial({ visible: false }));
         hitMesh.position.set(ex, y, ez);
-        this.scaffoldMoeGroup.add(hitMesh);
+        moeSub.add(hitMesh);
         this.registerClickable(
           hitMesh,
           {
@@ -1333,20 +1739,23 @@ export class NeuroScene {
           new THREE.Vector3(0.52, 0.62, 0.52),
         );
 
-        const eLbl = this.createTextLabel(`E${e + 1}`, 'txt-expert', () => {
-          this.selectAndFocus(
-            {
-              kind: 'expert',
-              layerIdx: l,
-              expertIdx: e,
-              label: `Слой ${l + 1} · Эксперт E${e + 1} (SwiGLU)`,
-            },
-            new THREE.Vector3(ex, y, ez),
-            new THREE.Vector3(0.52, 0.62, 0.52),
-          );
-        });
+        const eLbl = trackLbl(
+          this.createTextLabel(`E${e + 1}`, 'txt-expert', () => {
+            this.selectAndFocus(
+              {
+                kind: 'expert',
+                layerIdx: l,
+                expertIdx: e,
+                label: `Слой ${l + 1} · Эксперт E${e + 1} (SwiGLU)`,
+              },
+              new THREE.Vector3(ex, y, ez),
+              new THREE.Vector3(0.52, 0.62, 0.52),
+            );
+          }),
+          0.75,
+        );
         eLbl.position.set(ex + 0.46, y + 0.05, ez);
-        this.scaffoldMoeGroup.add(eLbl);
+        moeSub.add(eLbl);
         expLblRow.push(eLbl);
       }
 
@@ -1375,6 +1784,8 @@ export class NeuroScene {
           if ('map' in m && m.map instanceof THREE.Texture) m.map.dispose();
           const idx = this.shaderMaterials.indexOf(m as THREE.ShaderMaterial);
           if (idx >= 0) this.shaderMaterials.splice(idx, 1);
+          const gIdx = this.growingFlowMats.findIndex((g) => g.mat === m);
+          if (gIdx >= 0) this.growingFlowMats.splice(gIdx, 1);
           m.dispose();
         }
       }
@@ -1415,21 +1826,10 @@ export class NeuroScene {
     return [...seq.slice(0, promptEnd), ...seq.slice(seq.length - tailCount)];
   }
 
-  public renderLiveTokenPreview(tokTrace: TokenizationTrace, shootThroughTower = false): void {
-    this.clearGroupDeep(this.tokenGroup);
-    this.clearGroupDeep(this.dynamicLinesGroup);
-    this.clearGroupDeep(this.memoryLinesGroup);
-    this.clearGroupDeep(this.attnLinesGroup);
-    this.clearGroupDeep(this.moeLinesGroup);
-    this.clearGroupDeep(this.summitGroup);
-    this.clearGroupDeep(this.ropeGroup);
-    this.clearGroupDeep(this.gqaGroup);
-    this.clearGroupDeep(this.attnMatrixGroup);
-    this.clearGroupDeep(this.expertAtlasGroup);
-    this.clearGroupDeep(this.samplingPlaneGroup);
-    this.clearGroupDeep(this.ragLinesGroup);
-    this.clearGroupDeep(this.attributionGroup);
-
+  private syncTokenNodesFromTrace(tokTrace: TokenizationTrace): {
+    streams: BezierStreamSpec[];
+    lastX: number;
+  } {
     const toks = tokTrace.tokens.slice(-20);
     const spacing = Math.min(0.98, 15.2 / Math.max(1, toks.length));
     const startX = -((toks.length - 1) * spacing) / 2 - 0.4;
@@ -1437,119 +1837,209 @@ export class NeuroScene {
     const cryoA = new THREE.Color(0x2563eb);
     const cryoB = new THREE.Color(0x38bdf8);
     const streams: BezierStreamSpec[] = [];
+    const visualTargets: TokenVisualTarget[] = [];
 
     toks.forEach((tok, idx) => {
       const tx = startX + idx * spacing;
       const tz = 2.05;
       const isSpecial = tok.kind === 'special';
       const tokCol = isSpecial ? new THREE.Color(0x64748b) : cryoB;
-
       const pillarH = isSpecial ? 0.08 : 0.24;
-      const pillar = new THREE.Mesh(
-        new THREE.BoxGeometry(spacing * 0.68, pillarH, 0.46),
-        new THREE.MeshBasicMaterial({
-          color: tokCol,
-          transparent: true,
-          opacity: isSpecial ? 0.16 : 0.34,
-          blending: THREE.AdditiveBlending,
-          depthWrite: false,
-        }),
-      );
-      pillar.position.set(tx, TOKEN_Y + pillarH / 2, tz);
-      this.tokenGroup.add(pillar);
 
-      const frame = new THREE.LineSegments(
-        new THREE.EdgesGeometry(new THREE.BoxGeometry(spacing * 0.78, 0.1, 0.56)),
-        new THREE.LineBasicMaterial({
-          color: tokCol,
-          transparent: true,
-          opacity: isSpecial ? 0.35 : 0.82,
-        }),
-      );
-      frame.position.set(tx, TOKEN_Y, tz);
-      this.tokenGroup.add(frame);
-
-      const safeDisp = formatTokenGlyph(tok.display.replace('▁', '␣'))
-        .replace(/&/g, '&amp;')
-        .replace(/</g, '&lt;')
-        .replace(/>/g, '&gt;');
-
-      const lbl = this.createHtmlLabel(
-        `<div class="txt-tok-wrap">
-          <span class="txt-tok ${isSpecial ? '' : 'active'}">${safeDisp}</span>
-          <span class="txt-tok-weight">#${tok.id}</span>
-        </div>`,
-        '',
-      );
-      lbl.position.set(tx, TOKEN_Y - 0.28, tz + 0.34);
-      this.tokenGroup.add(lbl);
-
-      // Live feeder curve & particles rising from 3D Prompt Input directly into each BPE token!
-      const src = new THREE.Vector3(
-        promptOrigin.x + (tx - promptOrigin.x) * 0.35,
-        promptOrigin.y,
-        promptOrigin.z,
-      );
-      const dst = new THREE.Vector3(tx, TOKEN_Y, tz);
-      const ctrl = new THREE.Vector3((src.x + dst.x) * 0.5, -0.32, (src.z + dst.z) * 0.5);
-
-      this.dynamicLinesGroup.add(
-        this.createFlowLine(
-          new THREE.QuadraticBezierCurve3(src, ctrl, dst).getPoints(18),
-          cryoA,
-          tokCol,
-          { speed: 1.25, density: 2.0, baseAlpha: 0.25, pulseAlpha: 0.78 },
-        ),
-      );
+      visualTargets.push({
+        key: `tok:${tok.pos}:${tok.id}`,
+        pos: tok.pos,
+        id: tok.id,
+        display: formatTokenGlyph(tok.display.replace('▁', '␣')),
+        subText: `#${tok.id}`,
+        subClass: isSpecial ? 'txt-tok' : 'txt-tok active',
+        x: tx,
+        width: spacing,
+        pillarH,
+        color: tokCol,
+        pillarOpacity: isSpecial ? 0.16 : 0.34,
+        frameOpacity: isSpecial ? 0.35 : 0.82,
+        showPin: !isSpecial,
+        showFeeder: true,
+        clickableMeta: {
+          element: {
+            kind: 'embedding',
+            tokenPos: tok.pos,
+            label: `Токен [${tok.pos}] «${tok.display}» (ID ${tok.id})`,
+          },
+          label: tok.display,
+        },
+      });
 
       if (!isSpecial) {
+        const src = new THREE.Vector3(
+          promptOrigin.x + (tx - promptOrigin.x) * 0.35,
+          promptOrigin.y,
+          promptOrigin.z,
+        );
+        const dst = new THREE.Vector3(tx, TOKEN_Y, tz);
+        const ctrl = new THREE.Vector3((src.x + dst.x) * 0.5, -0.32, (src.z + dst.z) * 0.5);
         streams.push({
+          key: `feeder:${idx}`,
           p0: src,
           p1: ctrl,
           p2: dst,
           colorA: cryoA,
           colorB: cryoB,
-          count: 14,
-          speed: 0.85,
-          size: 1.35,
-          spread: 0.025,
+          count: 10,
+          speed: 0.72,
+          size: 1.28,
+          spread: 0.022,
         });
       }
     });
 
-    if (shootThroughTower && this.layerY.length > 0) {
-      // Instant visual wakeup at t=0ms: fire prefill particle surge up the 6-block residual spine!
-      const lastX = startX + Math.max(0, toks.length - 1) * spacing;
-      const entry = new THREE.Vector3(lastX, TOKEN_Y + 0.2, 2.05);
+    this.tokenRunway.syncTokens(visualTargets);
+    const lastX = startX + Math.max(0, toks.length - 1) * spacing;
+    this.lastActiveTokenPos.set(lastX, TOKEN_Y + 0.22, 2.05);
+    return { streams, lastX };
+  }
+
+  private pushPrefillStreams(reachedLayers: number, waveIdx: number): void {
+    const streams: BezierStreamSpec[] = [];
+    const cryoA = new THREE.Color(0x2563eb);
+    const cryoB = new THREE.Color(0x38bdf8);
+
+    // Keep gentle prompt->token feeder flow
+    for (let i = 0; i < Math.min(12, Math.max(1, this.tokenRunway.activeCount)); i++) {
+      const tip = this.tokenRunway.getTipPosition(i);
+      if (!tip) continue;
+      const src = new THREE.Vector3(-0.4 + (tip.x + 0.4) * 0.35, -0.92, 2.72);
+      streams.push({
+        key: `feeder:${i}`,
+        p0: src,
+        p1: new THREE.Vector3((src.x + tip.x) * 0.5, -0.32, (src.z + tip.z) * 0.5),
+        p2: new THREE.Vector3(tip.x, TOKEN_Y, tip.z),
+        colorA: cryoA,
+        colorB: cryoB,
+        count: 8,
+        speed: 0.78,
+        size: 1.2,
+        spread: 0.02,
+      });
+    }
+
+    if (this.layerY.length > 0 && reachedLayers >= 0) {
+      const entry = this.lastActiveTokenPos.clone();
       const spine0 = new THREE.Vector3(0, this.layerY[0], 0);
       streams.push({
+        key: 'prefill:entry->L0',
         p0: entry,
-        p1: new THREE.Vector3(lastX * 0.4, (TOKEN_Y + this.layerY[0]) * 0.5, 1.1),
+        p1: new THREE.Vector3(entry.x * 0.4, (TOKEN_Y + this.layerY[0]) * 0.5, 1.1),
         p2: spine0,
         colorA: cryoB,
-        colorB: getThermalColor(0.22),
-        count: 28,
-        speed: 1.45,
-        size: 1.65,
-        spread: 0.05,
+        colorB: getThermalColor(1 / (this.nLayers + 1)),
+        count: 26,
+        speed: 1.05,
+        size: 1.55,
+        spread: 0.045,
       });
-      for (let l = 0; l < this.layerY.length - 1; l++) {
+
+      const maxEdge = Math.min(this.layerY.length - 1, reachedLayers);
+      for (let l = 0; l < maxEdge; l++) {
         const pA = new THREE.Vector3(0, this.layerY[l], 0);
         const pB = new THREE.Vector3(0, this.layerY[l + 1], 0);
+        const isWaveHere = this.prefillWaveActive && Math.abs(l - waveIdx) <= 1;
         streams.push({
+          key: `prefill:spine:${l}`,
           p0: pA,
-          p1: new THREE.Vector3(0, (pA.y + pB.y) * 0.5, 0.25),
+          p1: new THREE.Vector3(0, (pA.y + pB.y) * 0.5, 0.22),
           p2: pB,
-          colorA: getThermalColor((l + 1) / (this.layerY.length + 1)),
-          colorB: getThermalColor((l + 2) / (this.layerY.length + 1)),
-          count: 22,
-          speed: 1.55,
+          colorA: getThermalColor((l + 1) / (this.nLayers + 1)),
+          colorB: getThermalColor((l + 2) / (this.nLayers + 1)),
+          count: isWaveHere ? 32 : 18,
+          speed: isWaveHere ? 1.25 : 0.92,
+          size: isWaveHere ? 1.7 : 1.4,
+          spread: 0.05,
+        });
+      }
+
+      if (reachedLayers >= this.layerY.length) {
+        const topY = this.layerY[this.layerY.length - 1];
+        streams.push({
+          key: 'prefill:top->lmhead',
+          p0: new THREE.Vector3(0, topY, 0),
+          p1: new THREE.Vector3(0, (topY + this.lmHeadPos.y) * 0.5, 0.12),
+          p2: this.lmHeadPos.clone(),
+          colorA: getThermalColor(this.nLayers / (this.nLayers + 1)),
+          colorB: getThermalColor(0.98),
+          count: 24,
+          speed: 1.05,
           size: 1.55,
-          spread: 0.06,
+          spread: 0.04,
+        });
+      }
+
+      // Subtle lateral attention/router shimmer on the active frontier layer
+      const fl = Math.max(0, Math.min(this.nLayers - 1, this.prefillWaveActive ? waveIdx : reachedLayers));
+      if (this.layerY[fl] !== undefined && this.attnHeadMeshes[fl]?.[0]) {
+        const lCol = getThermalColor((fl + 1) / (this.nLayers + 1));
+        const hMid = this.getHeadPosition(fl, Math.floor(this.nHeads / 2));
+        const resPos = new THREE.Vector3(0, this.layerY[fl], 0);
+        const routerPos = new THREE.Vector3(2.25, this.layerY[fl], 0);
+        streams.push({
+          key: `prefill:attn:${fl}`,
+          p0: hMid,
+          p1: new THREE.Vector3(-2.15, this.layerY[fl] + 0.1, hMid.z * 0.35),
+          p2: resPos,
+          colorA: cryoB,
+          colorB: lCol,
+          count: 14,
+          speed: 0.95,
+          size: 1.3,
+          spread: 0.03,
+        });
+        streams.push({
+          key: `prefill:moe:${fl}`,
+          p0: resPos,
+          p1: new THREE.Vector3(1.1, this.layerY[fl] + 0.08, 0),
+          p2: routerPos,
+          colorA: lCol,
+          colorB: getThermalColor((fl + 2) / (this.nLayers + 1)),
+          count: 14,
+          speed: 0.95,
+          size: 1.3,
+          spread: 0.03,
         });
       }
     }
 
+    this.buildBezierStreamParticles(streams);
+  }
+
+  public renderLiveTokenPreview(tokTrace: TokenizationTrace, shootThroughTower = false): void {
+    if (shootThroughTower) {
+      this.beginPrefillPhase(tokTrace);
+      return;
+    }
+
+    if (tokTrace.tokens.length === 0) {
+      this.setIdleIfNoConversation();
+      return;
+    }
+
+    if (!this.towerBuilt) {
+      this.phase = 'tokenizing';
+      if (!this.userHasMovedCamera) {
+        this.frameCameraForCurrentState();
+      }
+    }
+
+    if (this.phase === 'prefill') {
+      this.syncTokenNodesFromTrace(tokTrace);
+      const reached = this.towerBuilt ? this.nLayers : Math.max(0, this.prefillLastCascadeIdx);
+      const wave = this.prefillWaveActive ? Math.max(0, this.prefillLastWaveBucket) : reached;
+      this.pushPrefillStreams(reached, wave);
+      return;
+    }
+
+    const { streams } = this.syncTokenNodesFromTrace(tokTrace);
+    // While typing before submitting on a fresh session, show ONLY clean Prompt -> Tokens particles!
     this.buildBezierStreamParticles(streams);
   }
 
@@ -3222,12 +3712,27 @@ export class NeuroScene {
     const traceExperts = step.layers[0]?.moe.router_probs.length || 4;
     this.configureArchitecture(traceLayers, traceHeads, traceExperts);
 
+    const wasNotBuilt = !this.towerBuilt;
+    this.phase = 'active';
+    this.towerBuilt = true;
+    this.prefillWaveActive = false;
+    for (let i = 0; i < this.layerTargetReveal.length; i++) {
+      this.layerTargetReveal[i] = 1;
+    }
+    this.summitTargetReveal = 1;
+    if (this.hasAnswerVisible) {
+      this.answerTargetReveal = 1;
+      this.answerPendingReveal = false;
+    }
+    if (wasNotBuilt && !this.userHasMovedCamera) {
+      this.frameCameraForCurrentState();
+    }
+
     const clampedStage = Math.max(0, Math.min(stageIdx, step.micro_stages.length - 1));
     const activeStage = step.micro_stages[clampedStage];
     this.activeStageKind = activeStage.kind;
     this.activeStageLayer = activeStage.layer_idx;
 
-    this.clearGroupDeep(this.tokenGroup);
     this.clearGroupDeep(this.dynamicLinesGroup);
     this.clearGroupDeep(this.memoryLinesGroup);
     this.clearGroupDeep(this.attnLinesGroup);
@@ -3244,18 +3749,17 @@ export class NeuroScene {
     const attnFocus = step.layers[focusLayer].attention;
     const meanAttn = attnFocus.last_token_mean;
 
-    // 1. Self-Explanatory Bottom Token Runway (with Attention Weight Emitter Pillars!)
+    // 1. Persistent Smooth Bottom Token Runway (no clearGroupDeep jitter!)
     const seq = step.sequence_tokens;
     const visTokens = this.selectVisibleTokens(seq, step.sep_pos);
     const spacing = Math.min(0.98, 15.2 / Math.max(1, visTokens.length));
     const startX = -((visTokens.length - 1) * spacing) / 2 - 0.4;
 
-    const tokenEmitterTips = new Map<number, THREE.Vector3>();
     const xraySeq = activeStage.logit_lens?.seq_tokens ?? [];
+    const tokenTargets: TokenVisualTarget[] = [];
 
     visTokens.forEach((tok, idx) => {
       const tx = startX + idx * spacing;
-      const tz = 2.05;
       const isLastQuery = tok.pos === seq.length - 1;
       const isGen = tok.role === 'generated';
       const wAttn = meanAttn[tok.pos] ?? 0;
@@ -3266,124 +3770,48 @@ export class NeuroScene {
           ? new THREE.Color(0x2dd4bf)
           : new THREE.Color(0x38bdf8);
 
-      // Vertical Attention Contribution Pillar rising directly from each token!
-      // Visually explains WHY some tokens emit strong streams (tall bright pillar) vs weak ones!
       const pillarH = isLastQuery ? 0.34 : 0.05 + wAttn * 1.15;
-      const pillarMat = new THREE.MeshBasicMaterial({
-        color: tokCol,
-        transparent: true,
-        opacity: isLastQuery ? 0.42 : 0.08 + Math.min(0.65, wAttn * 1.2),
-        blending: THREE.AdditiveBlending,
-        depthWrite: false,
-      });
-      const pillar = new THREE.Mesh(
-        new THREE.BoxGeometry(spacing * 0.68, pillarH, 0.48),
-        pillarMat,
-      );
-      pillar.position.set(tx, TOKEN_Y + pillarH / 2, tz);
-      this.tokenGroup.add(pillar);
-
-      const frame = new THREE.LineSegments(
-        new THREE.EdgesGeometry(new THREE.BoxGeometry(spacing * 0.78, 0.1, 0.56)),
-        new THREE.LineBasicMaterial({
-          color: tokCol,
-          transparent: true,
-          opacity: isLastQuery ? 0.9 : 0.22 + Math.min(0.65, wAttn * 1.3),
-        }),
-      );
-      frame.position.set(tx, TOKEN_Y, tz);
-      this.tokenGroup.add(frame);
-
-      const xray = xraySeq[tok.pos];
-      if (xray?.barcode) {
-        const bTex = this.makeBarcodeTexture(xray.barcode, tokCol);
-        const bPlane = new THREE.Mesh(
-          new THREE.PlaneGeometry(spacing * 0.74, 0.18),
-          new THREE.MeshBasicMaterial({ map: bTex, transparent: true }),
-        );
-        bPlane.rotation.x = -Math.PI / 2;
-        bPlane.position.set(tx, TOKEN_Y + 0.055, tz);
-        this.tokenGroup.add(bPlane);
-      }
-
-      // Exact emitter tip at top center of this token's pillar!
-      const tipPos = new THREE.Vector3(tx, TOKEN_Y + pillarH, tz);
-      tokenEmitterTips.set(tok.pos, tipPos);
-      if (isLastQuery) this.lastActiveTokenPos.copy(tipPos);
-
-      // Tiny glowing emitter pinpoint on tokens contributing meaningful K/V stream
-      if (wAttn >= 0.05 || isLastQuery) {
-        const pin = new THREE.Mesh(
-          new THREE.SphereGeometry(0.045, 10, 10),
-          new THREE.MeshBasicMaterial({ color: tokCol }),
-        );
-        pin.position.copy(tipPos);
-        this.tokenGroup.add(pin);
-      }
-
-      const hit = new THREE.Mesh(
-        new THREE.BoxGeometry(spacing * 0.84, Math.max(0.4, pillarH + 0.2), 0.7),
-        new THREE.MeshBasicMaterial({ visible: false }),
-      );
-      hit.position.set(tx, TOKEN_Y + pillarH / 2, tz);
-      this.tokenGroup.add(hit);
-      this.registerClickable(
-        hit,
-        {
-          kind: 'embedding',
-          tokenPos: tok.pos,
-          label: `Токен [${tok.pos}] «${tok.display}» (ID ${tok.id})`,
-        },
-        tipPos,
-      );
-
-      // 2-line OpenMono token label: Token text + Attention contribution % (or Q for active query!)
       const weightText = isLastQuery
         ? 'Q · запрос'
         : wAttn >= 0.03
           ? `${Math.round(wAttn * 100)}%`
           : '';
       const cls = isLastQuery ? 'txt-tok active' : isGen ? 'txt-tok gen' : 'txt-tok';
-      const safeDisp = formatTokenGlyph(tok.display)
-        .replace(/&/g, '&amp;')
-        .replace(/</g, '&lt;')
-        .replace(/>/g, '&gt;');
+      const xray = xraySeq[tok.pos];
 
-      const lbl = this.createHtmlLabel(
-        `<div class="txt-tok-wrap">
-          <span class="${cls}">${safeDisp}</span>
-          ${weightText ? `<span class="txt-tok-weight">${weightText}</span>` : ''}
-        </div>`,
-        '',
-        () => {
-          this.selectAndFocus(
-            {
-              kind: 'embedding',
-              tokenPos: tok.pos,
-              label: `Токен [${tok.pos}] «${tok.display}» (ID ${tok.id})`,
-            },
-            tipPos,
-          );
+      tokenTargets.push({
+        key: `tok:${tok.pos}:${tok.id}`,
+        pos: tok.pos,
+        id: tok.id,
+        display: formatTokenGlyph(tok.display),
+        subText: weightText,
+        subClass: cls,
+        x: tx,
+        width: spacing,
+        pillarH,
+        color: tokCol,
+        pillarOpacity: isLastQuery ? 0.42 : 0.08 + Math.min(0.65, wAttn * 1.2),
+        frameOpacity: isLastQuery ? 0.9 : 0.22 + Math.min(0.65, wAttn * 1.3),
+        showPin: wAttn >= 0.05 || isLastQuery,
+        showFeeder: !isGen,
+        barcodeTexture: xray?.barcode ? this.makeBarcodeTexture(xray.barcode, tokCol) : null,
+        clickableMeta: {
+          element: {
+            kind: 'embedding',
+            tokenPos: tok.pos,
+            label: `Токен [${tok.pos}] «${tok.display}» (ID ${tok.id})`,
+          },
+          label: tok.display,
         },
-      );
-      lbl.position.set(tx, TOKEN_Y - 0.3, tz + 0.36);
-      this.tokenGroup.add(lbl);
-
-      // Subtle feeder filament from 3D Prompt Plate into prompt tokens
-      if (!isGen) {
-        const pSrc = new THREE.Vector3(-0.4 + (tx + 0.4) * 0.35, -0.92, 2.72);
-        const pDst = new THREE.Vector3(tx, TOKEN_Y, tz);
-        const pMid = new THREE.Vector3((pSrc.x + pDst.x) * 0.5, -0.35, (pSrc.z + pDst.z) * 0.5);
-        this.dynamicLinesGroup.add(
-          new THREE.Line(
-            new THREE.BufferGeometry().setFromPoints(
-              new THREE.QuadraticBezierCurve3(pSrc, pMid, pDst).getPoints(12),
-            ),
-            new THREE.LineBasicMaterial({ color: 0x1d4ed8, transparent: true, opacity: 0.22 }),
-          ),
-        );
-      }
+      });
     });
+
+    const tokenEmitterTips = this.tokenRunway.syncTokens(tokenTargets);
+    const lastSeqPos = seq[seq.length - 1]?.pos;
+    if (lastSeqPos !== undefined) {
+      const qTip = tokenEmitterTips.get(lastSeqPos);
+      if (qTip) this.lastActiveTokenPos.copy(qTip);
+    }
 
     // Active Query Token (Q) sends its primary representation straight into Base of Residual Spine!
     const l0Base = new THREE.Vector3(0, this.layerY[0], 0);
@@ -3393,49 +3821,50 @@ export class NeuroScene {
         new THREE.QuadraticBezierCurve3(this.lastActiveTokenPos, qCtrl, l0Base).getPoints(24),
         new THREE.Color(0xfef08a),
         getThermalColor(1 / (this.nLayers + 1)),
-        { speed: 0.9, density: 2.2, baseAlpha: 0.32, pulseAlpha: 0.75 },
+        { speed: 0.9, density: 2.2, baseAlpha: 0.32, pulseAlpha: 0.75, startProgress: 0.45 },
       ),
     );
     streams.push({
+      key: 'q->L0',
       p0: this.lastActiveTokenPos.clone(),
       p1: qCtrl,
       p2: l0Base,
       colorA: new THREE.Color(0xfef08a),
       colorB: getThermalColor(1 / (this.nLayers + 1)),
-      count: 36,
+      count: 34,
       speed: 0.58,
       size: 1.5,
       spread: 0.04,
     });
 
-    // 2. Update All Transformer Layers & Frosted Shelves
+    // 2. Update Smooth Targets for All Transformer Layers & Frosted Shelves
     for (let l = 0; l < this.nLayers; l++) {
       const lData = step.layers[l];
       const y = this.layerY[l];
       const tLayer = (l + 1) / (this.nLayers + 1);
       const lColor = getThermalColor(tLayer);
       const nextColor = getThermalColor((l + 2) / (this.nLayers + 1));
+      const targets = this.layerNodeTargets[l];
 
       const layerReached =
         clampedStage === 0
           ? false
           : activeStage.layer_idx >= l || activeStage.kind === 'sample';
 
-      // Boost frosted glass reflex on active layer
-      if (this.shelfMaterials[l]) {
-        this.shelfMaterials[l].uniforms.uActiveBoost.value =
-          l === focusLayer ? 1.0 : layerReached ? 0.55 : 0.15;
+      if (targets) {
+        targets.shelfBoost = l === focusLayer ? 1.0 : layerReached ? 0.55 : 0.18;
       }
 
       if (layerReached) {
         const yNext = l < this.nLayers - 1 ? this.layerY[l + 1] : this.lmHeadPos.y;
         streams.push({
+          key: `spine:${l}`,
           p0: new THREE.Vector3(0, y, 0),
           p1: new THREE.Vector3(0, (y + yNext) * 0.5, 0),
           p2: new THREE.Vector3(0, yNext, 0),
           colorA: lColor,
           colorB: nextColor,
-          count: 30,
+          count: 28,
           speed: 0.68,
           size: 1.45,
           spread: 0.035,
@@ -3444,17 +3873,18 @@ export class NeuroScene {
 
       const headWeights = lData.attention.last_token_heads;
       for (let h = 0; h < this.nHeads; h++) {
-        const mesh = this.attnHeadMeshes[l][h];
-        const mat = mesh.material as THREE.ShaderMaterial;
         const peak = Math.max(...(headWeights[h] || [0.25]));
-        mat.uniforms.uColor.value.copy(lData.attention.fault ? new THREE.Color(0xf59e0b) : lColor);
-        mat.uniforms.uIntensity.value = layerReached ? 0.7 + peak * 0.95 : 0.25;
+        if (targets) {
+          targets.headColors[h].copy(lData.attention.fault ? new THREE.Color(0xf59e0b) : lColor);
+          targets.headIntensities[h] = layerReached ? 0.7 + peak * 0.95 : 0.25;
+        }
       }
 
       const hasResFault = Boolean(lData.residual_fault);
-      const resMat = this.residualNodes[l].material as THREE.ShaderMaterial;
-      resMat.uniforms.uColor.value.copy(hasResFault ? new THREE.Color(0xf43f5e) : lColor);
-      resMat.uniforms.uIntensity.value = layerReached ? (hasResFault ? 1.85 : 1.25) : 0.3;
+      if (targets) {
+        targets.resColor.copy(hasResFault ? new THREE.Color(0xf43f5e) : lColor);
+        targets.resIntensity = layerReached ? (hasResFault ? 1.85 : 1.25) : 0.3;
+      }
       (this.faultRings[l].material as THREE.MeshBasicMaterial).opacity =
         hasResFault && layerReached ? 0.88 : 0;
 
@@ -3463,7 +3893,7 @@ export class NeuroScene {
       if (topThought) {
         lensEl.textContent = `${hasResFault ? '⚡ ' : ''}${formatTokenGlyph(topThought.display)} ${formatProb(topThought.prob)}`;
         lensEl.style.color = hasResFault ? '#fb7185' : `#${lColor.getHexString()}`;
-        lensEl.style.opacity = layerReached ? '0.96' : '0.32';
+        lensEl.dataset.baseOpacity = layerReached ? '0.96' : '0.32';
       }
 
       // MoE Router & Experts
@@ -3471,9 +3901,10 @@ export class NeuroScene {
       const selectedSet = new Set(moe.selected_experts);
       const disabledSet = new Set((moe.fault?.disabled_experts as number[] | undefined) ?? []);
 
-      const routerMat = this.routerMeshes[l].material as THREE.ShaderMaterial;
-      routerMat.uniforms.uColor.value.copy(moe.fault ? new THREE.Color(0xc084fc) : lColor);
-      routerMat.uniforms.uIntensity.value = layerReached ? 1.25 : 0.32;
+      if (targets) {
+        targets.routerColor.copy(moe.fault ? new THREE.Color(0xc084fc) : lColor);
+        targets.routerIntensity = layerReached ? 1.25 : 0.32;
+      }
 
       for (let e = 0; e < this.nExperts; e++) {
         const ez = -1.75 + (this.nExperts > 1 ? (e / (this.nExperts - 1)) * 3.5 : 0);
@@ -3484,8 +3915,6 @@ export class NeuroScene {
         const isSel = selectedSet.has(e) && layerReached;
         const isDis = disabledSet.has(e);
 
-        const core = this.expertCoreMeshes[l][e];
-        const coreMat = core.material as THREE.ShaderMaterial;
         const lblEl = this.expertLabels[l][e].element;
 
         const pStart = new THREE.Vector3(2.25, y, 0);
@@ -3494,21 +3923,26 @@ export class NeuroScene {
         const curvePts = new THREE.QuadraticBezierCurve3(pStart, pMid, pEnd).getPoints(20);
 
         if (isDis) {
-          coreMat.uniforms.uColor.value.setHex(0xf43f5e);
-          coreMat.uniforms.uIntensity.value = 0.7;
+          if (targets) {
+            targets.expertColors[e].setHex(0xf43f5e);
+            targets.expertIntensities[e] = 0.7;
+            targets.expertScales[e] = 0.85;
+          }
           lblEl.textContent = `✕ ${eTag}`;
           lblEl.style.color = '#fb7185';
-          lblEl.style.opacity = '0.85';
+          lblEl.dataset.baseOpacity = '0.85';
         } else if (isSel) {
           const isForced = moe.fault && moe.fault.forced_expert === e;
           const activeCol = isForced ? new THREE.Color(0xc084fc) : lColor;
-          coreMat.uniforms.uColor.value.copy(activeCol);
-          coreMat.uniforms.uIntensity.value = 1.45;
-          core.scale.setScalar(0.95 + prob * 0.75);
+          if (targets) {
+            targets.expertColors[e].copy(activeCol);
+            targets.expertIntensities[e] = 1.45;
+            targets.expertScales[e] = 0.95 + prob * 0.75;
+          }
 
           lblEl.textContent = `${eTag} ${formatProb(prob)}`;
           lblEl.style.color = `#${activeCol.getHexString()}`;
-          lblEl.style.opacity = '1';
+          lblEl.dataset.baseOpacity = '1';
 
           this.moeLinesGroup.add(
             this.createFlowLine(curvePts, lColor, nextColor, {
@@ -3516,6 +3950,7 @@ export class NeuroScene {
               density: 2.2,
               baseAlpha: 0.32,
               pulseAlpha: 0.85,
+              startProgress: 0.42,
             }),
           );
 
@@ -3526,30 +3961,32 @@ export class NeuroScene {
               new THREE.QuadraticBezierCurve3(pEnd, retMid, retEnd).getPoints(20),
               nextColor,
               nextColor,
-              { speed: 1.25, density: 2.0, baseAlpha: 0.18, pulseAlpha: 0.62 },
+              { speed: 1.25, density: 2.0, baseAlpha: 0.18, pulseAlpha: 0.62, startProgress: 0.42 },
             ),
           );
 
           if (this.vis.moe) {
             streams.push({
+              key: `moe:${l}:${e}`,
               p0: pStart,
               p1: pMid,
               p2: pEnd,
               colorA: lColor,
               colorB: nextColor,
-              count: l === focusLayer ? 34 : 16,
+              count: l === focusLayer ? 30 : 14,
               speed: 0.72 + prob * 0.32,
               size: 1.45,
               spread: 0.04,
             });
             if (l === focusLayer) {
               streams.push({
+                key: `moe_ret:${l}:${e}`,
                 p0: pEnd,
                 p1: retMid,
                 p2: retEnd,
                 colorA: nextColor,
                 colorB: nextColor,
-                count: 24,
+                count: 22,
                 speed: 0.78,
                 size: 1.35,
                 spread: 0.04,
@@ -3557,12 +3994,14 @@ export class NeuroScene {
             }
           }
         } else {
-          coreMat.uniforms.uColor.value.setHex(0x475569);
-          coreMat.uniforms.uIntensity.value = 0.18;
-          core.scale.setScalar(0.72);
+          if (targets) {
+            targets.expertColors[e].setHex(0x475569);
+            targets.expertIntensities[e] = 0.18;
+            targets.expertScales[e] = 0.72;
+          }
           lblEl.textContent = `${eTag} ${formatProb(prob)}`;
           lblEl.style.color = '#64748b';
-          lblEl.style.opacity = '0.42';
+          lblEl.dataset.baseOpacity = '0.42';
 
           this.moeLinesGroup.add(
             new THREE.Line(
@@ -3644,12 +4083,13 @@ export class NeuroScene {
 
         if (this.vis.attention) {
           streams.push({
+            key: `attn:${focusLayer}:${h}:${tok.pos}`,
             p0: tip,
             p1: ctrl,
             p2: headCenter,
             colorA: coldBlue,
             colorB: headCol,
-            count: Math.max(6, Math.round(wH * 38)),
+            count: Math.max(6, Math.round(wH * 34)),
             speed: 0.55 + wH * 0.4,
             size: 1.25 + wH * 0.85,
             spread: 0.03,
@@ -3665,12 +4105,13 @@ export class NeuroScene {
       );
       if (this.vis.attention) {
         streams.push({
+          key: `attn_wo:${focusLayer}:${h}`,
           p0: headCenter,
           p1: outMid,
           p2: woCenter,
           colorA: headCol,
           colorB: focusThermal,
-          count: 12,
+          count: 11,
           speed: 0.78,
           size: 1.25,
           spread: 0.02,
@@ -3681,12 +4122,13 @@ export class NeuroScene {
     // Stream from W_O Collector -> Residual Core (0, y, 0)!
     if (this.vis.attention) {
       streams.push({
+        key: `wo_res:${focusLayer}`,
         p0: woCenter,
         p1: new THREE.Vector3(woCenter.x * 0.5, woCenter.y, 0),
         p2: resCenter,
         colorA: focusThermal,
         colorB: focusThermal,
-        count: 26,
+        count: 24,
         speed: 0.85,
         size: 1.45,
         spread: 0.025,
@@ -3754,6 +4196,7 @@ export class NeuroScene {
   }
 
   public renderTrainingStep(rec: TrainStepRecord): void {
+    this.ensureExpandedForTraining();
     this.configureArchitecture(
       rec.layer_grads.length,
       this.nHeads,
@@ -3766,12 +4209,13 @@ export class NeuroScene {
     const coolGrad = new THREE.Color(0x8b5cf6);
 
     streams.push({
+      key: 'train:backprop_spine',
       p0: this.lmHeadPos.clone(),
       p1: new THREE.Vector3(0, this.lmHeadPos.y * 0.5, 0),
       p2: new THREE.Vector3(0, TOKEN_Y, 0),
       colorA: hotGrad,
       colorB: coolGrad,
-      count: 130,
+      count: 110,
       speed: 0.85,
       size: 1.8,
       spread: 0.1,
@@ -3784,19 +4228,21 @@ export class NeuroScene {
       const gNorm = grads ? grads.attn_grad_norm + grads.moe_grad_norm : 0.5;
       const tLayer = (l + 1) / (this.nLayers + 1);
       const lCol = getThermalColor(tLayer);
+      const targets = this.layerNodeTargets[l];
 
-      if (this.shelfMaterials[l]) {
-        this.shelfMaterials[l].uniforms.uActiveBoost.value = Math.min(1.0, 0.3 + gNorm * 0.45);
+      if (targets) {
+        targets.shelfBoost = Math.min(1.0, 0.3 + gNorm * 0.45);
       }
 
       const lensEl = this.lensLabels[l].element;
       lensEl.textContent = `∇L ${gNorm.toFixed(2)}`;
       lensEl.style.color = '#f472b6';
-      lensEl.style.opacity = '0.95';
+      lensEl.dataset.baseOpacity = '0.95';
 
       for (let h = 0; h < this.nHeads; h++) {
         const hp = this.getHeadPosition(l, h);
         streams.push({
+          key: `train:attn:${l}:${h}`,
           p0: new THREE.Vector3(0, y, 0),
           p1: new THREE.Vector3(-2.15, y, hp.z * 0.4),
           p2: hp,
@@ -3813,26 +4259,26 @@ export class NeuroScene {
         const ez = -1.75 + (this.nExperts > 1 ? (e / (this.nExperts - 1)) * 3.5 : 0);
         const ex = 5.25;
         const u = util[e] ?? 0.25;
-
-        const core = this.expertCoreMeshes[l][e];
-        const coreMat = core.material as THREE.ShaderMaterial;
         const lblEl = this.expertLabels[l][e].element;
 
-        coreMat.uniforms.uColor.value.copy(lCol);
-        coreMat.uniforms.uIntensity.value = 0.5 + u * 2.2;
-        core.scale.setScalar(0.7 + u * 1.4);
+        if (targets) {
+          targets.expertColors[e].copy(lCol);
+          targets.expertIntensities[e] = 0.5 + u * 2.2;
+          targets.expertScales[e] = 0.7 + u * 1.4;
+        }
 
         lblEl.textContent = `E${e + 1} ${formatProb(u)}`;
         lblEl.style.color = `#${lCol.getHexString()}`;
-        lblEl.style.opacity = '0.95';
+        lblEl.dataset.baseOpacity = '0.95';
 
         streams.push({
+          key: `train:moe:${l}:${e}`,
           p0: new THREE.Vector3(0, y, 0),
           p1: new THREE.Vector3(2.8, y + 0.15, ez * 0.5),
           p2: new THREE.Vector3(ex, y, ez),
           colorA: hotGrad,
           colorB: lCol,
-          count: Math.max(8, Math.round(u * 55)),
+          count: Math.max(8, Math.round(u * 50)),
           speed: 0.85,
           size: 1.35,
           spread: 0.03,
@@ -3880,10 +4326,8 @@ export class NeuroScene {
   }
 
   public resetCamera(): void {
-    const midY = (this.summitY + 2.8) * 0.48;
-    this.desiredTarget.set(0, midY, 0);
-    this.camera.position.set(0.3, midY + 0.6, 30.5 + (this.nLayers > 4 ? 5.5 : 0));
-    this.isAnimatingTarget = true;
+    this.userHasMovedCamera = false;
+    this.frameCameraForCurrentState();
     this.clearSelection(true);
   }
 
@@ -3902,7 +4346,10 @@ export class NeuroScene {
       this.pointer.y = -((e.clientY - rect.top) / rect.height) * 2 + 1;
 
       this.raycaster.setFromCamera(this.pointer, this.camera);
-      const hits = this.raycaster.intersectObjects(Array.from(this.clickableMap.keys()), false);
+      const visibleClickables = Array.from(this.clickableMap.keys()).filter((obj) =>
+        isObjectChainVisible(obj),
+      );
+      const hits = this.raycaster.intersectObjects(visibleClickables, false);
       if (hits.length > 0) {
         const meta = this.clickableMap.get(hits[0].object);
         if (meta) this.selectAndFocus(meta.element, meta.focusPos, meta.boxSize, meta.boxEuler);
@@ -3924,15 +4371,304 @@ export class NeuroScene {
     this.labelRenderer.setSize(w, h);
   }
 
+  private applyDetailGroupCollapse(
+    group: THREE.Group,
+    baseVisible: boolean,
+    collapseT: number,
+    fade: number,
+  ): void {
+    const show = baseVisible && fade > 0.008;
+    group.visible = show;
+    if (!show) return;
+    const s = 1 - 0.58 * collapseT;
+    group.scale.setScalar(s);
+    group.position.set(0, 1.65 * (1 - s) - collapseT * 1.4, 0);
+    group.traverse((obj) => {
+      if (obj instanceof LabelObject) {
+        const baseOp = parseFloat(obj.element.dataset.baseOpacity || '1');
+        obj.element.style.opacity = (baseOp * fade).toFixed(3);
+        obj.element.style.pointerEvents = fade > 0.35 ? 'auto' : 'none';
+      } else if (obj instanceof THREE.Line || obj instanceof THREE.Mesh) {
+        const mat = obj.material;
+        if (mat instanceof THREE.ShaderMaterial && mat.uniforms.uFade) {
+          mat.uniforms.uFade.value = fade;
+        } else if (
+          (mat instanceof THREE.MeshBasicMaterial || mat instanceof THREE.LineBasicMaterial) &&
+          mat.visible
+        ) {
+          if (mat.userData.baseOpacity === undefined) {
+            mat.userData.baseOpacity = mat.opacity;
+          }
+          mat.transparent = true;
+          mat.opacity = (mat.userData.baseOpacity as number) * fade;
+        }
+      }
+    });
+  }
+
   private animate = (): void => {
     requestAnimationFrame(this.animate);
     const t = this.clock.getElapsedTime();
+    const dt = Math.min(0.05, Math.max(0.001, t - this.lastAnimTime));
+    this.lastAnimTime = t;
 
+    const kReveal = 1 - Math.exp(-5.4 * dt);
+    const kCollapse = 1 - Math.exp(-6.2 * dt);
+    const kNode = 1 - Math.exp(-8.5 * dt);
+    const camRate = this.phase === 'prefill' && !this.towerBuilt ? 2.3 : 4.8;
+    const kCam = 1 - Math.exp(-camRate * dt);
+
+    // 1. Drive Prefill Animation:
+    //    - First prompt: cascade L1 -> LN -> LM Head growth smoothly during GPU prefill wait
+    //    - Subsequent turns: sweep a luminous prefill wave up the already-built tower!
+    if (this.phase === 'prefill') {
+      const elapsed = t - this.prefillStartTime;
+      if (!this.towerBuilt) {
+        const stepDelay = 0.28;
+        const reached = Math.floor(elapsed / stepDelay);
+        for (let l = 0; l < this.nLayers; l++) {
+          this.layerTargetReveal[l] = reached >= l ? 1 : 0;
+        }
+        this.summitTargetReveal = reached >= this.nLayers ? 1 : 0;
+        const clampedCascade = Math.min(this.nLayers, reached);
+        if (clampedCascade !== this.prefillLastCascadeIdx) {
+          this.prefillLastCascadeIdx = clampedCascade;
+          this.pushPrefillStreams(clampedCascade, clampedCascade);
+        }
+        if (this.answerPendingReveal && this.summitReveal > 0.35) {
+          this.answerTargetReveal = 1;
+          this.answerPendingReveal = false;
+        }
+      } else if (this.prefillWaveActive) {
+        const waveCycle = (elapsed / 1.35) % 1.0;
+        const wavePos = waveCycle * (this.nLayers + 0.5);
+        const waveBucket = Math.min(this.nLayers - 1, Math.floor(wavePos));
+        if (waveBucket !== this.prefillLastWaveBucket) {
+          this.prefillLastWaveBucket = waveBucket;
+          this.pushPrefillStreams(this.nLayers, waveBucket);
+        }
+        for (let l = 0; l < this.nLayers; l++) {
+          const dist = l - wavePos;
+          const bell = Math.exp(-(dist * dist) / 0.85);
+          const targets = this.layerNodeTargets[l];
+          if (targets) {
+            targets.shelfBoost = 0.22 + bell * 0.88;
+            targets.resIntensity = 0.48 + bell * 1.15;
+            targets.routerIntensity = 0.45 + bell * 1.05;
+            for (let h = 0; h < targets.headIntensities.length; h++) {
+              targets.headIntensities[h] = 0.35 + bell * 0.95;
+            }
+          }
+        }
+      }
+    }
+
+    // 2. Smoothly integrate collapseT, summitReveal, answerReveal, and per-layer reveal
+    const targetCollapse = this.isCollapsed ? 1 : 0;
+    this.collapseT += (targetCollapse - this.collapseT) * kCollapse;
+    if (Math.abs(targetCollapse - this.collapseT) < 0.0008) this.collapseT = targetCollapse;
+
+    this.summitReveal += (this.summitTargetReveal - this.summitReveal) * kReveal;
+    this.answerReveal += (this.answerTargetReveal - this.answerReveal) * kReveal;
+
+    const collapseLayerFade = 1 - smoothstep01(0.0, 0.72, this.collapseT);
+    const collapseDetailFade = 1 - smoothstep01(0.0, 0.52, this.collapseT);
+    const collapseEase = easeInOutCubic(this.collapseT);
+
+    // Grow active flow lines smoothly from 0 -> 1
+    for (let i = this.growingFlowMats.length - 1; i >= 0; i--) {
+      const item = this.growingFlowMats[i];
+      const nextP = Math.min(1.0, item.mat.uniforms.uDrawProgress.value + dt * item.speed);
+      item.mat.uniforms.uDrawProgress.value = nextP;
+      if (nextP >= 0.999) {
+        this.growingFlowMats.splice(i, 1);
+      }
+    }
+
+    // Update shader time uniforms
     for (let i = 0; i < this.shaderMaterials.length; i++) {
       this.shaderMaterials[i].uniforms.uTime.value = t;
     }
-    if (this.streamMaterial) this.streamMaterial.uniforms.uTime.value = t;
-    if (this.dustMaterial) this.dustMaterial.uniforms.uTime.value = t;
+
+    // 3. Per-layer growth, collapse compression, shader fade, and smooth node lerping
+    let maxRevealProgress = 0;
+    for (let l = 0; l < this.nLayers; l++) {
+      this.layerReveal[l] += (this.layerTargetReveal[l] - this.layerReveal[l]) * kReveal;
+      const rev = this.layerReveal[l];
+      const revEase = easeOutCubic(rev);
+      if (rev > 0.01) {
+        maxRevealProgress = Math.max(maxRevealProgress, ((l + revEase) / Math.max(1, this.nLayers)) * 0.92);
+      }
+
+      const layerFade = revEase * collapseLayerFade;
+      const grp = this.layerGroups[l];
+      if (grp) {
+        grp.visible = layerFade > 0.006;
+        if (grp.visible) {
+          const y = this.layerY[l];
+          const s = (0.82 + 0.18 * revEase) * (1 - 0.66 * collapseEase);
+          const deltaY = -(1 - revEase) * 1.15 - collapseEase * (y - 1.65);
+          grp.scale.setScalar(s);
+          grp.position.set(0, y * (1 - s) + deltaY, 0);
+        }
+      }
+
+      const mats = this.layerShaderMats[l];
+      if (mats) {
+        for (let m = 0; m < mats.length; m++) {
+          if (mats[m].uniforms.uFade) mats[m].uniforms.uFade.value = layerFade;
+        }
+      }
+      const lbls = this.layerLabelObjs[l];
+      if (lbls) {
+        const showLbls = this.vis.labels && layerFade > 0.03;
+        for (let j = 0; j < lbls.length; j++) {
+          const el = lbls[j].element;
+          const baseOp = parseFloat(el.dataset.baseOpacity || '0.9');
+          el.style.opacity = showLbls ? (baseOp * layerFade).toFixed(3) : '0';
+          el.style.pointerEvents = showLbls && layerFade > 0.35 ? 'auto' : 'none';
+        }
+      }
+
+      // Smoothly interpolate node intensities, colors & scales (eliminates snappy visual jumps!)
+      const targets = this.layerNodeTargets[l];
+      if (targets && layerFade > 0.006) {
+        if (this.shelfMaterials[l]) {
+          const curB = this.shelfMaterials[l].uniforms.uActiveBoost.value;
+          this.shelfMaterials[l].uniforms.uActiveBoost.value = curB + (targets.shelfBoost - curB) * kNode;
+        }
+        const resMat = this.residualNodes[l]?.material as THREE.ShaderMaterial | undefined;
+        if (resMat) {
+          resMat.uniforms.uColor.value.lerp(targets.resColor, kNode);
+          resMat.uniforms.uIntensity.value += (targets.resIntensity - resMat.uniforms.uIntensity.value) * kNode;
+        }
+        const routerMat = this.routerMeshes[l]?.material as THREE.ShaderMaterial | undefined;
+        if (routerMat) {
+          routerMat.uniforms.uColor.value.lerp(targets.routerColor, kNode);
+          routerMat.uniforms.uIntensity.value += (targets.routerIntensity - routerMat.uniforms.uIntensity.value) * kNode;
+        }
+        const hRow = this.attnHeadMeshes[l];
+        if (hRow) {
+          for (let h = 0; h < hRow.length; h++) {
+            const hMat = hRow[h].material as THREE.ShaderMaterial;
+            hMat.uniforms.uColor.value.lerp(targets.headColors[h], kNode);
+            hMat.uniforms.uIntensity.value += (targets.headIntensities[h] - hMat.uniforms.uIntensity.value) * kNode;
+          }
+        }
+        const eRow = this.expertCoreMeshes[l];
+        if (eRow) {
+          for (let e = 0; e < eRow.length; e++) {
+            const eMat = eRow[e].material as THREE.ShaderMaterial;
+            eMat.uniforms.uColor.value.lerp(targets.expertColors[e], kNode);
+            eMat.uniforms.uIntensity.value += (targets.expertIntensities[e] - eMat.uniforms.uIntensity.value) * kNode;
+            const curS = eRow[e].scale.x;
+            eRow[e].scale.setScalar(curS + (targets.expertScales[e] - curS) * kNode);
+          }
+        }
+      }
+    }
+
+    // 4. Residual Spine smooth draw & fade
+    if (this.summitReveal > 0.05) {
+      maxRevealProgress = Math.max(maxRevealProgress, 0.92 + 0.08 * easeOutCubic(this.summitReveal));
+    }
+    this.spineDrawProgress += (maxRevealProgress - this.spineDrawProgress) * kReveal;
+    if (this.spineMaterial) {
+      const spineFade = smoothstep01(0.0, 0.14, this.spineDrawProgress) * collapseLayerFade;
+      this.spineMaterial.uniforms.uDrawProgress.value = this.spineDrawProgress;
+      this.spineMaterial.uniforms.uFade.value = spineFade;
+      this.scaffoldResidualGroup.visible = this.vis.residual && spineFade > 0.008;
+    }
+
+    // Floor grid gently brightens as the tower comes alive
+    if (this.gridMesh) {
+      const targetGridOp =
+        this.phase === 'idle' ? 0.22 : this.isCollapsed ? 0.34 : 0.3 + 0.42 * maxRevealProgress;
+      const gm = this.gridMesh.material as THREE.Material;
+      gm.opacity += (targetGridOp - gm.opacity) * kReveal;
+    }
+
+    // 5. Summit LM Head smooth reveal & collapse
+    const summitFade = easeOutCubic(this.summitReveal) * collapseLayerFade;
+    this.scaffoldSummitGroup.visible = this.vis.summit && summitFade > 0.008;
+    if (this.scaffoldSummitGroup.visible) {
+      const s = (0.78 + 0.22 * easeOutCubic(this.summitReveal)) * (1 - 0.62 * collapseEase);
+      const dy = -(1 - easeOutCubic(this.summitReveal)) * 0.9 - collapseEase * (this.lmHeadPos.y - 1.65);
+      this.scaffoldSummitGroup.scale.setScalar(s);
+      this.scaffoldSummitGroup.position.set(0, this.lmHeadPos.y * (1 - s) + dy, 0);
+    }
+    for (let i = 0; i < this.summitShaderMats.length; i++) {
+      this.summitShaderMats[i].uniforms.uFade.value = summitFade;
+    }
+    for (let i = 0; i < this.summitLabelObjs.length; i++) {
+      const el = this.summitLabelObjs[i].element;
+      const baseOp = parseFloat(el.dataset.baseOpacity || '0.92');
+      el.style.opacity = this.vis.labels && summitFade > 0.03 ? (baseOp * summitFade).toFixed(3) : '0';
+    }
+
+    // 6. 3D Answer Platform smooth emergence & smooth vertical glide on collapse/expand!
+    const ansEase = easeOutCubic(this.answerReveal);
+    const showAns = this.vis.promptAnswer && (this.hasAnswerVisible || this.answerReveal > 0.015) && ansEase > 0.008;
+    this.answer3DObj.visible = showAns;
+    this.answerPlateMesh.visible = showAns;
+    if (showAns) {
+      const expandedY = this.summitY + 3.45;
+      const collapsedY = 3.15;
+      const ansY = expandedY + (collapsedY - expandedY) * collapseEase - (1 - ansEase) * 0.9;
+      const ansZ = 0 + (1.85 - 0) * collapseEase;
+      this.answerPlateMesh.position.set(0, ansY, ansZ);
+      this.answer3DObj.position.set(0, ansY + 0.03, ansZ);
+      (this.answerPlateMesh.material as THREE.ShaderMaterial).uniforms.uFade.value = ansEase;
+      this.answerNodeDiv.style.opacity = ansEase.toFixed(3);
+    }
+
+    // 7. Compact Prompt <-> Answer Bridge Capsule (smoothly reveals when collapsed!)
+    const bridgeAlpha = smoothstep01(0.28, 0.96, this.collapseT) * (this.hasBuiltTower() ? 1 : 0);
+    this.compactBridgeGroup.visible = bridgeAlpha > 0.008;
+    if (this.compactBridgeLineMat) {
+      this.compactBridgeLineMat.uniforms.uFade.value = bridgeAlpha;
+    }
+    if (this.compactBridgeCoreMat && this.compactBridgeCoreMesh) {
+      this.compactBridgeCoreMat.uniforms.uFade.value = bridgeAlpha;
+      this.compactBridgeCoreMesh.rotation.y = t * 0.95;
+      this.compactBridgeCoreMesh.scale.setScalar(0.65 + 0.35 * bridgeAlpha);
+    }
+    if (this.compactBridgeLabel) {
+      this.compactBridgeLabel.element.style.opacity = bridgeAlpha.toFixed(3);
+      this.compactBridgeLabel.element.style.pointerEvents = bridgeAlpha > 0.4 ? 'auto' : 'none';
+    }
+
+    // 8. Auxiliary Detail Groups smooth collapse compression & fade
+    const towerActiveFade =
+      (this.phase === 'active' ? 1 : smoothstep01(0.0, 0.4, maxRevealProgress)) * collapseDetailFade;
+    this.applyDetailGroupCollapse(this.attnLinesGroup, this.vis.attention, collapseEase, towerActiveFade);
+    this.applyDetailGroupCollapse(this.moeLinesGroup, this.vis.moe, collapseEase, towerActiveFade);
+    this.applyDetailGroupCollapse(this.dynamicLinesGroup, true, collapseEase, towerActiveFade);
+    this.applyDetailGroupCollapse(this.summitGroup, this.vis.summit, collapseEase, summitFade);
+    this.applyDetailGroupCollapse(this.ropeGroup, this.vis.rope, collapseEase, towerActiveFade);
+    this.applyDetailGroupCollapse(this.gqaGroup, this.vis.gqa, collapseEase, towerActiveFade);
+    this.applyDetailGroupCollapse(this.attnMatrixGroup, this.vis.attnMatrix, collapseEase, towerActiveFade);
+    this.applyDetailGroupCollapse(this.expertAtlasGroup, this.vis.expertAtlas, collapseEase, towerActiveFade);
+    this.applyDetailGroupCollapse(
+      this.samplingPlaneGroup,
+      this.vis.samplingPlane && this.vis.summit,
+      collapseEase,
+      summitFade,
+    );
+    this.applyDetailGroupCollapse(this.attributionGroup, this.vis.attribution, collapseEase, towerActiveFade);
+    this.applyDetailGroupCollapse(this.loopCoreGroup, this.vis.loopCore, collapseEase, towerActiveFade);
+    this.applyDetailGroupCollapse(this.memoryGroup, this.vis.memory, collapseEase, collapseDetailFade);
+    this.applyDetailGroupCollapse(this.memoryLinesGroup, this.vis.memory, collapseEase, towerActiveFade);
+    this.applyDetailGroupCollapse(this.ragGroup, this.vis.rag, collapseEase, collapseDetailFade);
+    this.applyDetailGroupCollapse(this.ragLinesGroup, this.vis.rag, collapseEase, towerActiveFade);
+
+    // 9. Ambient dust softly breathes in as scene awakens
+    if (this.dustMaterial) {
+      this.dustMaterial.uniforms.uTime.value = t;
+      const dustTarget = this.phase === 'idle' ? 0.24 : this.isCollapsed ? 0.42 : 0.95;
+      this.dustMaterial.uniforms.uFade.value += (dustTarget - this.dustMaterial.uniforms.uFade.value) * kReveal;
+    }
+
     (this.signalOrb.material as THREE.ShaderMaterial).uniforms.uTime.value = t;
     (this.promptPlateMesh.material as THREE.ShaderMaterial).uniforms.uTime.value = t;
     (this.answerPlateMesh.material as THREE.ShaderMaterial).uniforms.uTime.value = t;
@@ -3947,10 +4683,25 @@ export class NeuroScene {
       (this.selectionBox.material as THREE.LineBasicMaterial).opacity = 0.68 + Math.sin(t * 3.4) * 0.24;
     }
 
+    // 10. Update Persistent Smooth Token Runway & Persistent GPU Particle Pool
+    this.tokenRunway.update(dt, this.collapseT, this.vis.labels);
+    const slowFactor = this.slowMotion ? 0.26 : 1.0;
+    const particleGlobalFade = this.vis.particles ? 1.0 : 0.0;
+    this.particlePool.update(dt, slowFactor, this.collapseT, 1.65, particleGlobalFade);
+
+    // 11. Silky Auto-Frame Camera & Target Gliding
     if (this.isAnimatingTarget) {
-      this.controls.target.lerp(this.desiredTarget, 0.08);
-      if (this.controls.target.distanceTo(this.desiredTarget) < 0.02) {
+      this.controls.target.lerp(this.desiredTarget, kCam);
+      if (this.controls.target.distanceTo(this.desiredTarget) < 0.025) {
+        this.controls.target.copy(this.desiredTarget);
         this.isAnimatingTarget = false;
+      }
+    }
+    if (this.isAnimatingCamera) {
+      this.camera.position.lerp(this.desiredCamPos, kCam);
+      if (this.camera.position.distanceTo(this.desiredCamPos) < 0.04) {
+        this.camera.position.copy(this.desiredCamPos);
+        this.isAnimatingCamera = false;
       }
     }
 
