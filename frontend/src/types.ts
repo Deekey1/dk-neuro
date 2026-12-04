@@ -2,6 +2,10 @@ export interface DKNeuroConfig {
   model_name: string;
   model_id?: string;
   unloaded?: boolean;
+  is_gguf?: boolean;
+  quant_tag?: string;
+  has_engram?: boolean;
+  telemetry_mode?: string;
   is_looped?: boolean;
   is_moe?: boolean;
   vocab_size: number;
@@ -518,6 +522,7 @@ export interface LibraryModelEntry {
   verified: boolean;
   arch_family: string;
   engine_type?: string;
+  gguf_quant?: string;
   params_total_b?: number;
   params_active_b?: number;
   params_effective_b?: number;
@@ -566,6 +571,7 @@ export interface RemoteSearchItem {
   stars?: number;
   gated?: boolean;
   has_safetensors?: boolean;
+  has_gguf?: boolean;
   library?: string;
   description?: string;
   license?: string;
@@ -580,8 +586,18 @@ export interface RemoteSearchResponse {
   error?: string;
 }
 
+export interface GgufQuantOption {
+  quant: string;
+  disk_gb: number;
+  ram_gb: number;
+  files_count: number;
+  fit: ModelFitInfo;
+  recommended: boolean;
+}
+
 export interface RemoteInspectFile {
   filename: string;
+  remote_path?: string;
   size_bytes: number;
   size_mb: number;
   url: string;
@@ -604,7 +620,11 @@ export interface RemoteInspectResponse {
   license?: string;
   params_total_b?: number;
   arch_family?: string;
+  engine_type?: string;
   model_type?: string;
+  is_gguf?: boolean;
+  selected_quant?: string;
+  gguf_quants?: GgufQuantOption[];
   layers?: number;
   d_model?: number;
   d_ff?: number;

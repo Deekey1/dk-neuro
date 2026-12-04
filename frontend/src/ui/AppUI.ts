@@ -1056,10 +1056,12 @@ export class AppUI {
       !isUnloaded &&
       (this.info.active_profile === 'qwen_moe' ||
         this.info.active_profile === 'inkling2' ||
-        this.info.active_profile === 'universal_hf');
+        this.info.active_profile === 'universal_hf' ||
+        this.info.active_profile === 'gguf');
     const isInkling = !isUnloaded && (this.info.active_profile === 'inkling2' || this.info.model_config.is_looped);
+    const isGguf = !isUnloaded && (this.info.active_profile === 'gguf' || Boolean(this.info.model_config.is_gguf));
     const isUniversal = !isUnloaded && this.info.active_profile === 'universal_hf';
-    const isQwen3 = !isUnloaded && !isInkling && !isUniversal && nRawExp >= 100;
+    const isQwen3 = !isUnloaded && !isInkling && !isUniversal && !isGguf && nRawExp >= 100;
     const shortModelTitle = this.info.model_config.model_name
       .replace(/^DK NEURO ·\s*/i, '')
       .replace(/\s*\([^)]*\)\s*$/, '')
@@ -1068,15 +1070,17 @@ export class AppUI {
       ? 'НЕТ МОДЕЛИ'
       : isInkling
         ? 'INKLING-2 · LOOP 3×12'
-        : isUniversal
-          ? shortModelTitle.toUpperCase()
-          : this.info.active_profile === 'qwen_moe'
-            ? isQwen3
-              ? 'QWEN3-MoE'
-              : 'QWEN1.5-MoE'
-            : this.info.active_profile === 'ultra'
-              ? 'ULTRA'
-              : 'BASE';
+        : isGguf
+          ? `GGUF · ${shortModelTitle.toUpperCase()}`
+          : isUniversal
+            ? shortModelTitle.toUpperCase()
+            : this.info.active_profile === 'qwen_moe'
+              ? isQwen3
+                ? 'QWEN3-MoE'
+                : 'QWEN1.5-MoE'
+              : this.info.active_profile === 'ultra'
+                ? 'ULTRA'
+                : 'BASE';
 
     const qStat = this.info.qwen_status;
     const inkStat = this.info.inkling_status;
@@ -1107,6 +1111,9 @@ export class AppUI {
     } else if (isInkling) {
       modelBtnLabel = `⟳ Inkling-2-Mini (3×12) ▾`;
       modelBtnOn = true;
+    } else if (isGguf) {
+      modelBtnLabel = `⚡ ${shortModelTitle} ▾`;
+      modelBtnOn = true;
     } else if (isUniversal) {
       modelBtnLabel = `● ${shortModelTitle} ▾`;
       modelBtnOn = true;
@@ -1130,9 +1137,11 @@ export class AppUI {
             .map((m) => {
               const tagColor = m.arch_family.includes('Loop')
                 ? '#f0abfc'
-                : m.arch_family.includes('MoE')
-                  ? '#6ee7b7'
-                  : '#7dd3fc';
+                : m.engine_type === 'gguf' || m.arch_family.includes('GGUF')
+                  ? '#fcd34d'
+                  : m.arch_family.includes('MoE')
+                    ? '#6ee7b7'
+                    : '#7dd3fc';
               const subBits = [
                 m.params_total_b ? `${m.params_total_b}B` : '',
                 m.layers ? `${m.layers}L` : '',
@@ -1360,6 +1369,7 @@ export class AppUI {
         this.info.active_profile === 'qwen_moe' ||
         this.info.active_profile === 'inkling2' ||
         this.info.active_profile === 'universal_hf' ||
+        this.info.active_profile === 'gguf' ||
         this.info.active_profile === 'unloaded'
       ) {
         this.showModelMenu = !this.showModelMenu;
@@ -1853,15 +1863,17 @@ export class AppUI {
         ? 'ВЫГРУЖЕНА'
         : this.info.active_profile === 'inkling2'
           ? 'INKLING2 · 3×12'
-          : this.info.active_profile === 'universal_hf'
-            ? this.info.model_config.model_name.replace(/^DK NEURO ·\s*/i, '').slice(0, 18).toUpperCase()
-            : this.info.active_profile === 'qwen_moe'
-              ? (((this.info.model_config as unknown as Record<string, number>).n_raw_experts ?? 60) >= 100
-                  ? 'QWEN3 · 128E'
-                  : 'QWEN1.5 · 60E')
-              : this.info.active_profile === 'ultra'
-                ? 'ULTRA 28M'
-                : 'BASE';
+          : this.info.active_profile === 'gguf'
+            ? `GGUF · ${this.info.model_config.model_name.replace(/^DK NEURO ·\s*/i, '').replace(/\s*\([^)]*\)\s*$/, '').slice(0, 16).toUpperCase()}`
+            : this.info.active_profile === 'universal_hf'
+              ? this.info.model_config.model_name.replace(/^DK NEURO ·\s*/i, '').slice(0, 18).toUpperCase()
+              : this.info.active_profile === 'qwen_moe'
+                ? (((this.info.model_config as unknown as Record<string, number>).n_raw_experts ?? 60) >= 100
+                    ? 'QWEN3 · 128E'
+                    : 'QWEN1.5 · 60E')
+                : this.info.active_profile === 'ultra'
+                  ? 'ULTRA 28M'
+                  : 'BASE';
 
     const activeStepMem = this.trace?.steps[this.currentStepIdx]?.memory;
     const savedTurnsCount = this.chatHistory.filter((t) => !t.isStreaming && t.fullAnswer).length;

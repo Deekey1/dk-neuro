@@ -83,6 +83,7 @@ class InspectModelRequest(BaseModel):
     ref: str = Field(..., min_length=1, max_length=300)
     source: str = Field(default="auto", max_length=16)
     token: Optional[str] = Field(default=None, max_length=256)
+    quant: Optional[str] = Field(default=None, max_length=64)
 
 
 class DownloadModelRequest(BaseModel):
@@ -90,6 +91,7 @@ class DownloadModelRequest(BaseModel):
     source: str = Field(default="hf", max_length=16)
     repo_id: Optional[str] = Field(default=None, max_length=300)
     token: Optional[str] = Field(default=None, max_length=256)
+    quant: Optional[str] = Field(default=None, max_length=64)
 
 
 class CancelDownloadRequest(BaseModel):
@@ -101,13 +103,13 @@ def _ensure_latest_moe_loaded() -> Dict[str, Any]:
     # Never trigger background model loading while switching models, when unloaded, or when any native backend profile is active.
     if engine._switching_model:
         return q_stat
-    if engine.active_profile in ("qwen_moe", "inkling2", "universal_hf", "unloaded"):
+    if engine.active_profile in ("qwen_moe", "inkling2", "universal_hf", "gguf", "unloaded"):
         return q_stat
     # Only auto-upgrade from base/ultra if no other thread is currently loading a model.
     if not engine._model_lock.acquire(blocking=False):
         return q_stat
     try:
-        if engine._switching_model or engine.active_profile in ("qwen_moe", "inkling2", "universal_hf", "unloaded"):
+        if engine._switching_model or engine.active_profile in ("qwen_moe", "inkling2", "universal_hf", "gguf", "unloaded"):
             return q_stat
         if q_stat["ready"]:
             engine.load_qwen_moe()
@@ -252,7 +254,7 @@ async def search_remote_models(q: str = "", source: str = "hf", limit: int = 16)
 @app.post("/api/models/inspect")
 async def inspect_remote_model(req: InspectModelRequest) -> Dict[str, Any]:
     try:
-        return await asyncio.to_thread(engine.library.inspect_remote, req.ref, req.source, req.token)
+        return await asyncio.to_thread(engine.library.inspect_remote, req.ref, req.source, req.token, req.quant)
     except Exception as exc:
         return {"compatible": False, "compat_note": f"Ошибка проверки: {exc}", "error": str(exc)}
 
@@ -265,6 +267,7 @@ async def start_model_download(req: DownloadModelRequest) -> Dict[str, Any]:
         req.source,
         req.repo_id,
         req.token,
+        req.quant,
     )
 
 
@@ -290,7 +293,7 @@ async def load_ultra_if_present() -> Dict[str, Any]:
             "switching_target": engine._switching_target,
         }
     async with gpu_lock:
-        if engine.active_profile in ("qwen_moe", "inkling2", "universal_hf") and engine.get_active_native_backend() is not None:
+        if engine.active_profile in ("qwen_moe", "inkling2", "universal_hf", "gguf") and engine.get_active_native_backend() is not None:
             return {
                 "status": "already_loaded",
                 "profile": engine.active_profile,
@@ -530,7 +533,7 @@ def restore_model() -> Dict[str, Any]:
         engine.active_profile
         if engine.active_profile == "unloaded"
         or (
-            engine.active_profile in ("qwen_moe", "inkling2", "universal_hf")
+            engine.active_profile in ("qwen_moe", "inkling2", "universal_hf", "gguf")
             and engine.get_active_native_backend() is not None
         )
         else None

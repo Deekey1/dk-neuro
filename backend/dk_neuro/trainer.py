@@ -58,6 +58,8 @@ class DKNeuroEngine:
         self.inkling_backend: Optional[Any] = None
         self.universal_backend: Optional[Any] = None
         self.loaded_universal_id: Optional[str] = None
+        self.gguf_backend: Optional[Any] = None
+        self.loaded_gguf_id: Optional[str] = None
         self.active_profile: str = "base"
         self.active_model_id: str = "qwen3-30b-a3b"
         self._model_lock = threading.RLock()
@@ -146,6 +148,8 @@ class DKNeuroEngine:
             return self.qwen_backend
         if self.active_profile == "universal_hf" and self.universal_backend is not None:
             return self.universal_backend
+        if self.active_profile == "gguf" and self.gguf_backend is not None:
+            return self.gguf_backend
         return None
 
     def _capture_info_snapshot(self) -> None:
@@ -234,6 +238,15 @@ class DKNeuroEngine:
             self.universal_backend = None
             self.loaded_universal_id = None
             changed = True
+        if keep != "gguf" and self.gguf_backend is not None:
+            try:
+                self.gguf_backend.close()
+            except Exception:
+                pass
+            del self.gguf_backend
+            self.gguf_backend = None
+            self.loaded_gguf_id = None
+            changed = True
         if changed:
             gc.collect()
             if torch.backends.mps.is_available():
@@ -285,6 +298,52 @@ class DKNeuroEngine:
                 self._switching_model = prev_switching
                 self._switching_target = prev_target
 
+    def load_gguf(self, entry: Dict[str, Any]) -> Dict[str, Any]:
+        from .gguf_engine import GGUFNativeBackend
+
+        target_dir = self.checkpoint_dir / entry["local_dir"]
+        if not is_model_dir_ready(target_dir):
+            return {"status": "not_ready", "model_id": entry["id"]}
+
+        mid = entry["id"]
+        with self._model_lock:
+            prev_switching = self._switching_model
+            prev_target = self._switching_target
+            self._switching_model = True
+            self._switching_target = mid
+            try:
+                if self.gguf_backend is not None and self.loaded_gguf_id != mid:
+                    self._release_gpu_backends(keep=None)
+                else:
+                    self._release_gpu_backends(keep="gguf")
+
+                if self.gguf_backend is None:
+                    self.gguf_backend = GGUFNativeBackend(
+                        model_dir=target_dir,
+                        cache_dir=self.checkpoint_dir,
+                        model_id=mid,
+                        display_name=entry.get("name") or target_dir.name,
+                        catalog_meta=entry,
+                    )
+                    self.loaded_gguf_id = mid
+
+                self.active_profile = "gguf"
+                self.active_model_id = mid
+                if self.model is None and self.tokenizer_path.exists() and self.base_ckpt_path.exists():
+                    self.load_base_checkpoint(set_active=False)
+                self._capture_info_snapshot()
+                return {
+                    "status": "loaded_gguf",
+                    "profile": "gguf",
+                    "model_id": mid,
+                    "device": str(self.gguf_backend.device),
+                    "params": self.gguf_backend.count_parameters(),
+                    "model_config": self.gguf_backend.get_config_summary(),
+                }
+            finally:
+                self._switching_model = prev_switching
+                self._switching_target = prev_target
+
     def load_inkling_loop(self) -> Dict[str, Any]:
         from .inkling_loop_engine import InklingLoopNativeBackend
 
@@ -331,7 +390,7 @@ class DKNeuroEngine:
             self._switching_model = True
             self._switching_target = model_id
             try:
-                if self.inkling_backend is not None or self.universal_backend is not None:
+                if self.inkling_backend is not None or self.universal_backend is not None or self.gguf_backend is not None:
                     self._release_gpu_backends(keep="qwen_moe")
                 if self.qwen_backend is not None and self.loaded_qwen_dir != target_dir:
                     self._release_gpu_backends(keep=None)
@@ -377,6 +436,8 @@ class DKNeuroEngine:
 
             specs = read_local_config_specs(target_dir)
             eng_type = entry.get("engine_type") or specs.get("engine_type") or "universal_hf"
+            if eng_type == "gguf" or specs.get("engine_type") == "gguf":
+                return self.load_gguf(entry)
             if eng_type == "inkling2" and target_dir.resolve() == self.inkling_dir.resolve():
                 return self.load_inkling_loop()
             if eng_type == "qwen_moe":

@@ -18,11 +18,55 @@ from typing import Any, Dict, List, Optional, Tuple
 
 import torch
 
+from .gguf_engine import (
+    _SPLIT_GGUF_RE,
+    _is_auxiliary_gguf,
+    check_gguf_dir_complete,
+    find_llama_server_binary,
+    infer_gguf_quant_tag,
+    read_local_gguf_specs,
+)
+
 
 USER_AGENT = "DK-NEURO-ModelManager/2.0"
 
 # Verified, open-access (non-gated) curated catalog of Hugging Face & GitHub models
 CURATED_MODELS: List[Dict[str, Any]] = [
+    {
+        "id": "qwen4-35b-a3b-gguf",
+        "legacy_aliases": ["qwen4", "qwen4-35b", "qwen4-35b-a3b"],
+        "name": "Qwen4-35B-A3B (GGUF · UD-Q4_K_XL)",
+        "publisher": "Qwen / Unsloth",
+        "source": "hf",
+        "repo_id": "unsloth/Qwen4-35B-A3B-GGUF",
+        "github_repo": "QwenLM/Qwen3",
+        "local_dir": "Qwen4-35B-A3B-GGUF-UD-Q4_K_XL",
+        "gguf_quant": "UD-Q4_K_XL",
+        "verified": True,
+        "arch_family": "Hybrid MoE (GGUF)",
+        "engine_type": "gguf",
+        "params_total_b": 35.0,
+        "params_active_b": 3.8,
+        "params_effective_b": 56.8,
+        "layers": 41,
+        "d_model": 2048,
+        "d_ff": 512,
+        "n_heads": 16,
+        "n_kv_heads": 2,
+        "n_experts": 256,
+        "top_k_experts": 8,
+        "context_len": 1048576,
+        "vocab_size": 248320,
+        "format": "GGUF · UD-Q4_K_XL",
+        "disk_gb": 36.24,
+        "ram_gb": 27.0,
+        "est_tok_s_m4": 48.0,
+        "license": "Apache 2.0",
+        "languages": ["RU", "EN", "Multi", "Code"],
+        "tags": ["gguf", "moe", "qwen4", "engram", "1m-context", "flagship"],
+        "summary": "Флагманский гибрид Qwen4 (3:1 Gated DeltaNet + Sparse Attention, 256 экспертов Top-8, 35B MoE + 20B Engram таблица с CPU/mmap выгрузкой, контекст 1M). Работает через llama.cpp Metal GPU (~45–55 tok/s) с реальными Top-8 вероятностями и KV-Cache.",
+        "features_3d": ["GGUF Metal GPU", "Real Top-8 Logprobs", "256E Hybrid MoE", "Engram CPU/mmap", "GQA 8×", "RoPE 1M", "RAG & KV-Cache", "Fault Lab"],
+    },
     {
         "id": "qwen3-30b-a3b",
         "legacy_aliases": ["qwen3", "qwen_moe"],
@@ -452,9 +496,16 @@ def _http_text(url: str, headers: Optional[Dict[str, str]] = None, timeout: int 
 
 
 def is_model_dir_ready(d: Path) -> bool:
-    """Checks whether a local Hugging Face / GitHub checkpoint directory is complete and loadable."""
+    """Checks whether a local Hugging Face / GitHub / GGUF checkpoint directory is complete and loadable."""
     if not d.exists() or not d.is_dir():
         return False
+    if any(True for _ in d.rglob("*.incomplete")) or any(True for _ in d.rglob("*.part")):
+        return False
+
+    # GGUF checkpoint support (single or multi-shard split .gguf)
+    if check_gguf_dir_complete(d):
+        return True
+
     if not (d / "config.json").exists():
         return False
     has_tok = any(
@@ -462,8 +513,6 @@ def is_model_dir_ready(d: Path) -> bool:
         for fn in ("tokenizer.json", "tokenizer.model", "vocab.json", "tokenizer_config.json")
     )
     if not has_tok:
-        return False
-    if any(True for _ in d.rglob("*.incomplete")) or any(True for _ in d.rglob("*.part")):
         return False
 
     idx_safe = d / "model.safetensors.index.json"
@@ -498,10 +547,10 @@ def is_model_dir_ready(d: Path) -> bool:
 
 
 def read_local_config_specs(d: Path) -> Dict[str, Any]:
-    """Extracts architecture specs directly from a local model directory's config.json."""
+    """Extracts architecture specs directly from a local model directory (config.json or GGUF header)."""
     cfg_path = d / "config.json"
     if not cfg_path.exists():
-        return {}
+        return read_local_gguf_specs(d)
     try:
         raw = json.loads(cfg_path.read_text(encoding="utf-8"))
         tcfg = raw.get("text_config", raw)
@@ -720,11 +769,13 @@ class ModelLibraryManager:
             seen_dirs.add(cm["local_dir"])
             models_out.append(enrich(cm))
 
-        # Auto-discover any extra local folders in checkpoints/
+        # Auto-discover any extra local folders in checkpoints/ (Safetensors or GGUF)
         for child in sorted(self.checkpoint_dir.iterdir()):
             if not child.is_dir() or child.name.startswith(".") or child.name in seen_dirs:
                 continue
-            if not (child / "config.json").exists():
+            has_cfg = (child / "config.json").exists()
+            has_gguf = check_gguf_dir_complete(child)
+            if not has_cfg and not has_gguf:
                 continue
             specs = read_local_config_specs(child)
             sz = self._dir_size_gb(child)
@@ -732,6 +783,7 @@ class ModelLibraryManager:
             if cid in seen_ids:
                 continue
             seen_ids.add(cid)
+            is_gg = specs.get("engine_type") == "gguf"
             models_out.append(
                 enrich({
                     "id": cid,
@@ -742,13 +794,17 @@ class ModelLibraryManager:
                     "local_dir": child.name,
                     "verified": False,
                     "disk_gb": sz,
-                    "ram_gb": round(sz * 1.12, 1),
-                    "format": "Local Safetensors",
+                    "ram_gb": round(sz * (0.85 if specs.get("has_engram") else 1.12), 1),
+                    "format": specs.get("format") or ("Local GGUF" if is_gg else "Local Safetensors"),
                     "license": "Local",
                     "languages": ["Multi"],
-                    "tags": ["local"],
-                    "summary": f"Обнаружена локальная модель в checkpoints/{child.name}.",
-                    "features_3d": ["Attention + Sinks", "GQA", "RoPE", "Logit Lens", "RAG & KV-Cache", "Fault Lab"],
+                    "tags": ["local", "gguf"] if is_gg else ["local"],
+                    "summary": f"Обнаружена локальная {'GGUF-' if is_gg else ''}модель в checkpoints/{child.name}.",
+                    "features_3d": (
+                        ["GGUF Metal GPU", "Real Top-8 Logprobs", "RoPE", "RAG & KV-Cache", "Fault Lab"]
+                        if is_gg
+                        else ["Attention + Sinks", "GQA", "RoPE", "Logit Lens", "RAG & KV-Cache", "Fault Lab"]
+                    ),
                     **specs,
                 })
             )
@@ -782,25 +838,28 @@ class ModelLibraryManager:
     def _search_hf(self, query: str, limit: int = 18) -> Dict[str, Any]:
         params = urllib.parse.urlencode({
             "search": query,
-            "pipeline_tag": "text-generation",
             "sort": "downloads",
             "direction": "-1",
-            "limit": str(limit),
+            "limit": str(min(40, limit * 2)),
         })
         url = f"https://huggingface.co/api/models?{params}"
         raw = _http_json(url, timeout=10)
+        allowed_pipes = {None, "", "text-generation", "image-text-to-text", "conversational", "text2text-generation"}
         results: List[Dict[str, Any]] = []
         for item in raw:
             rid = item.get("id") or item.get("modelId")
             if not rid:
                 continue
             tags = item.get("tags") or []
-            # Skip pure GGUF-only repos unless explicitly searched for gguf
-            if "gguf" in [t.lower() for t in tags] and "gguf" not in query.lower():
-                if "safetensors" not in [t.lower() for t in tags]:
-                    continue
-            has_safe = "safetensors" in [t.lower() for t in tags]
-            lib = item.get("library_name") or ""
+            low_tags = {str(t).lower() for t in tags}
+            pipe = item.get("pipeline_tag")
+            has_gguf = ("gguf" in low_tags) or ("gguf" in rid.lower())
+            has_safe = "safetensors" in low_tags
+            if pipe not in allowed_pipes and not has_gguf:
+                continue
+            if not has_safe and not has_gguf and (item.get("library_name") not in ("transformers", "mlx")):
+                continue
+            lib = item.get("library_name") or ("gguf" if has_gguf else "")
             gated = bool(item.get("gated"))
             pub = rid.split("/")[0] if "/" in rid else "HuggingFace"
             name = rid.split("/", 1)[1] if "/" in rid else rid
@@ -813,10 +872,13 @@ class ModelLibraryManager:
                 "likes": int(item.get("likes") or 0),
                 "gated": gated,
                 "has_safetensors": has_safe,
+                "has_gguf": has_gguf,
                 "library": lib,
                 "tags": tags[:6],
                 "url": f"https://huggingface.co/{rid}",
             })
+            if len(results) >= limit:
+                break
         return {"source": "hf", "query": query, "results": results}
 
     def _search_github(self, query: str, limit: int = 12) -> Dict[str, Any]:
@@ -861,13 +923,103 @@ class ModelLibraryManager:
             return source_hint, s
         return "hf", s
 
-    def inspect_remote(self, ref: str, source_hint: str = "auto", token: Optional[str] = None) -> Dict[str, Any]:
+    def inspect_remote(
+        self,
+        ref: str,
+        source_hint: str = "auto",
+        token: Optional[str] = None,
+        quant: Optional[str] = None,
+    ) -> Dict[str, Any]:
         src, repo_id = self._parse_ref(ref, source_hint)
         if src == "github":
             return self._inspect_github(repo_id, token=token)
-        return self._inspect_hf(repo_id, token=token)
+        return self._inspect_hf(repo_id, token=token, quant=quant)
 
-    def _inspect_hf(self, repo_id: str, token: Optional[str] = None) -> Dict[str, Any]:
+    def _group_hf_gguf_quants(
+        self,
+        repo_id: str,
+        siblings: List[Dict[str, Any]],
+        hw: Dict[str, Any],
+    ) -> List[Dict[str, Any]]:
+        """Groups top-level and subfolder .gguf shards by quantization variant (e.g. UD-Q4_K_XL, Q4_K_M)."""
+        groups: Dict[str, List[Dict[str, Any]]] = {}
+        is_qwen4 = "qwen4" in repo_id.lower()
+        for s in siblings:
+            fn = str(s.get("rfilename") or "")
+            if not fn.lower().endswith(".gguf"):
+                continue
+            if _is_auxiliary_gguf(fn):
+                continue
+            sz = int(s.get("size") or (s.get("lfs") or {}).get("size") or 0)
+            if sz > 0 and sz < 1024 * 1024:
+                continue
+
+            parts = fn.split("/")
+            if len(parts) >= 2:
+                q_key = parts[0].strip()
+            else:
+                q_key = infer_gguf_quant_tag(parts[-1])
+                if q_key == "GGUF":
+                    stem = re.sub(r"-\d{5}-of-\d{5}$", "", Path(parts[-1]).stem)
+                    q_key = stem[-24:] or "GGUF"
+
+            local_fname = Path(fn).name
+            groups.setdefault(q_key, []).append({
+                "filename": local_fname,
+                "remote_path": fn,
+                "size_bytes": sz,
+                "size_mb": round(sz / (1024 * 1024), 2),
+                "url": f"https://huggingface.co/{repo_id}/resolve/main/{urllib.parse.quote(fn, safe='/')}",
+            })
+
+        if not groups:
+            return []
+
+        pref_order = [
+            "UD-Q4_K_XL", "Q4_K_M", "UD-Q4_K_M", "UD-IQ4_XS", "IQ4_XS",
+            "Q4_K_S", "UD-Q5_K_XL", "Q5_K_M", "UD-Q3_K_XL", "Q6_K", "UD-Q6_K_XL", "Q8_0",
+        ]
+        avail_ram = max(4.0, float(hw.get("ram_total_gb", 32.0)))
+        out: List[Dict[str, Any]] = []
+        for q_key, flist in groups.items():
+            flist.sort(key=lambda x: x["filename"])
+            tot_b = sum(f["size_bytes"] for f in flist)
+            disk_gb = round(tot_b / 1e9, 2)
+            # For Qwen4 split GGUFs (shard 2 is Engram CPU/mmap table), GPU VRAM primarily holds shard 1
+            if is_qwen4 and len(flist) >= 2:
+                shard1_gb = flist[0]["size_bytes"] / 1e9
+                ram_gb = round(shard1_gb * 1.08 + 1.5, 1)
+            else:
+                ram_gb = round(max(0.5, disk_gb * 1.12), 1)
+            out.append({
+                "quant": q_key,
+                "files": flist,
+                "files_count": len(flist),
+                "disk_gb": disk_gb,
+                "ram_gb": ram_gb,
+                "fit": self._compute_fit(ram_gb, hw),
+                "recommended": False,
+            })
+
+        out.sort(key=lambda x: (x["disk_gb"], x["quant"]))
+
+        # Choose recommended quant: highest-priority preferred quant that fits in 75% RAM
+        rec_idx = -1
+        for pref in pref_order:
+            for idx, item in enumerate(out):
+                if item["quant"].upper() == pref and item["ram_gb"] <= avail_ram * 0.78:
+                    rec_idx = idx
+                    break
+            if rec_idx >= 0:
+                break
+        if rec_idx < 0:
+            fitting = [idx for idx, item in enumerate(out) if item["ram_gb"] <= avail_ram * 0.78]
+            rec_idx = fitting[len(fitting) // 2] if fitting else 0
+        if out:
+            out[rec_idx]["recommended"] = True
+        return out
+
+    def _inspect_hf(self, repo_id: str, token: Optional[str] = None, quant: Optional[str] = None) -> Dict[str, Any]:
         hdrs: Dict[str, str] = {}
         eff_tok = (token or os.environ.get("HF_TOKEN") or "").strip()
         if eff_tok:
@@ -875,6 +1027,12 @@ class ModelLibraryManager:
 
         meta = _http_json(f"https://huggingface.co/api/models/{repo_id}?blobs=true", headers=hdrs, timeout=12)
         siblings = meta.get("siblings") or []
+        hw = self.get_hardware_info()
+        gated = bool(meta.get("gated"))
+        tags = meta.get("tags") or []
+        lic = next((t.split("license:", 1)[1] for t in tags if isinstance(t, str) and t.startswith("license:")), "Unknown")
+
+        # 1) Check Safetensors / Transformers files
         files: List[Dict[str, Any]] = []
         total_bytes = 0
         has_safetensors = False
@@ -903,8 +1061,148 @@ class ModelLibraryManager:
                 "url": f"https://huggingface.co/{repo_id}/resolve/main/{urllib.parse.quote(fn)}",
             })
 
+        # 2) Check GGUF quant variants (both flat and subfolder layouts like unsloth/Qwen4-35B-A3B-GGUF)
+        gguf_groups = self._group_hf_gguf_quants(repo_id, siblings, hw)
+        use_gguf = bool(gguf_groups) and (not (has_config and has_safetensors and has_tokenizer) or bool(quant))
+
+        if use_gguf:
+            sel_group = None
+            if quant:
+                q_low = quant.strip().lower()
+                sel_group = next((g for g in gguf_groups if g["quant"].lower() == q_low), None)
+            if sel_group is None:
+                sel_group = next((g for g in gguf_groups if g["recommended"]), gguf_groups[0])
+
+            sel_quant = sel_group["quant"]
+            sel_files = sel_group["files"]
+            disk_gb = sel_group["disk_gb"]
+            ram_gb = sel_group["ram_gb"]
+
+            # Inspect architecture metadata via base_model config.json or HF gguf metadata block
+            arch_specs: Dict[str, Any] = {}
+            gguf_api_meta = meta.get("gguf") or {}
+            base_models: List[str] = []
+            card_base = (meta.get("cardData") or {}).get("base_model")
+            if isinstance(card_base, str):
+                base_models.append(card_base)
+            elif isinstance(card_base, list):
+                base_models.extend(str(x) for x in card_base if x)
+            for t in tags:
+                if isinstance(t, str) and t.startswith("base_model:") and "/" in t:
+                    bm = t.split("base_model:", 1)[1].split(":")[-1]
+                    if "/" in bm and bm not in base_models:
+                        base_models.append(bm)
+
+            cfg_raw = None
+            for cfg_repo in ([repo_id] if has_config else []) + base_models[:1]:
+                try:
+                    cfg_raw = _http_json(
+                        f"https://huggingface.co/{cfg_repo}/resolve/main/config.json",
+                        headers=hdrs,
+                        timeout=7,
+                    )
+                    if isinstance(cfg_raw, dict):
+                        break
+                except Exception:
+                    continue
+
+            if isinstance(cfg_raw, dict):
+                tcfg = cfg_raw.get("text_config", cfg_raw)
+                mtype = str(cfg_raw.get("model_type") or tcfg.get("model_type") or gguf_api_meta.get("architecture") or "gguf")
+                n_exp = int(
+                    tcfg.get("num_experts")
+                    or tcfg.get("n_routed_experts")
+                    or tcfg.get("num_local_experts")
+                    or 0
+                )
+                is_q4 = "qwen4" in mtype.lower() or "qwen4" in repo_id.lower()
+                arch_specs = {
+                    "model_type": mtype,
+                    "arch_family": "Hybrid MoE (GGUF)" if (is_q4 and n_exp > 1) else ("MoE (GGUF)" if n_exp > 1 else "Dense (GGUF)"),
+                    "engine_type": "gguf",
+                    "layers": int(tcfg.get("num_hidden_layers") or 0),
+                    "d_model": int(tcfg.get("hidden_size") or 0),
+                    "d_ff": int(tcfg.get("moe_intermediate_size") or tcfg.get("intermediate_size") or 0),
+                    "n_heads": int(tcfg.get("num_attention_heads") or 0),
+                    "n_kv_heads": int(tcfg.get("num_key_value_heads") or tcfg.get("num_attention_heads") or 0),
+                    "n_experts": n_exp,
+                    "top_k_experts": int(tcfg.get("num_experts_per_tok") or 0),
+                    "context_len": int(tcfg.get("max_position_embeddings") or gguf_api_meta.get("context_length") or 32768),
+                    "vocab_size": int(tcfg.get("unpadded_vocab_size") or tcfg.get("vocab_size") or 0),
+                    "quantization": f"GGUF · {sel_quant}",
+                }
+            else:
+                g_arch = str(gguf_api_meta.get("architecture") or "gguf")
+                arch_specs = {
+                    "model_type": g_arch,
+                    "arch_family": "MoE (GGUF)" if "moe" in g_arch.lower() else "Dense (GGUF)",
+                    "engine_type": "gguf",
+                    "context_len": int(gguf_api_meta.get("context_length") or 32768),
+                    "quantization": f"GGUF · {sel_quant}",
+                }
+
+            has_llama_srv = bool(find_llama_server_binary())
+            compatible = has_llama_srv and not (gated and not eff_tok)
+            compat_note = (
+                f"GGUF · {sel_quant} (llama.cpp Metal GPU) — быстрая генерация, реальная BPE-токенизация, реальные Top-8 вероятности и KV-Cache (без внутренних тензоров слоёв)"
+                if compatible
+                else (
+                    "Требуется доступ / HF Token (gated-репозиторий)"
+                    if gated and not eff_tok
+                    else "Установите llama.cpp (`brew install llama.cpp`) для запуска GGUF-моделей"
+                )
+            )
+            p_tot_api = gguf_api_meta.get("total")
+            params_b = round(float(p_tot_api) / 1e9, 2) if p_tot_api else (
+                35.0 if "35b" in repo_id.lower() else round(disk_gb * 1.6, 1)
+            )
+            repo_short = repo_id.split("/")[-1]
+            # Map curated default Qwen4 UD-Q4_K_XL to its canonical curated ID
+            if repo_id.lower() == "unsloth/qwen4-35b-a3b-gguf" and sel_quant.upper() == "UD-Q4_K_XL":
+                model_id = "qwen4-35b-a3b-gguf"
+                local_dir = "Qwen4-35B-A3B-GGUF-UD-Q4_K_XL"
+            else:
+                model_id = _slugify(f"{repo_short}-{sel_quant}")
+                local_dir = f"{repo_short}-{sel_quant}"
+
+            return {
+                "source": "hf",
+                "id": model_id,
+                "repo_id": repo_id,
+                "name": f"{repo_short} ({sel_quant})",
+                "publisher": repo_id.split("/")[0] if "/" in repo_id else "HuggingFace",
+                "local_dir": local_dir,
+                "url": f"https://huggingface.co/{repo_id}",
+                "downloads": int(meta.get("downloads") or 0),
+                "likes": int(meta.get("likes") or 0),
+                "gated": gated,
+                "license": lic,
+                "params_total_b": params_b,
+                "disk_gb": disk_gb,
+                "ram_gb": ram_gb,
+                "fit": sel_group["fit"],
+                "compatible": compatible,
+                "compat_note": compat_note,
+                "is_gguf": True,
+                "selected_quant": sel_quant,
+                "gguf_quants": [
+                    {
+                        "quant": g["quant"],
+                        "disk_gb": g["disk_gb"],
+                        "ram_gb": g["ram_gb"],
+                        "files_count": g["files_count"],
+                        "fit": g["fit"],
+                        "recommended": g["recommended"],
+                    }
+                    for g in gguf_groups
+                ],
+                "files": sorted(sel_files, key=lambda x: -x["size_bytes"]),
+                "files_count": len(sel_files),
+                **arch_specs,
+            }
+
         # Fetch live config.json to show exact layers, heads, experts, d_model, context length!
-        arch_specs: Dict[str, Any] = {}
+        arch_specs = {}
         if has_config:
             try:
                 cfg_raw = _http_json(
@@ -944,10 +1242,8 @@ class ModelLibraryManager:
             except Exception:
                 pass
 
-        hw = self.get_hardware_info()
         disk_gb = round(total_bytes / 1e9, 2)
         ram_gb = round(disk_gb * (2.6 if arch_specs.get("quantization") == "NVFP4" else 1.12), 1)
-        gated = bool(meta.get("gated"))
         compatible = has_config and has_safetensors and has_tokenizer
         compat_note = (
             "Полная 3D-совместимость (Transformers Safetensors + Tokenizer)"
@@ -955,7 +1251,7 @@ class ModelLibraryManager:
             else (
                 "Требуется доступ / HF Token (gated-репозиторий)"
                 if gated and not eff_tok
-                else "Не найдены стандартные .safetensors + config.json + tokenizer"
+                else "Не найдены стандартные .safetensors + config.json + tokenizer (или .gguf)"
             )
         )
 
@@ -963,9 +1259,6 @@ class ModelLibraryManager:
         st_info = meta.get("safetensors") or {}
         p_total = st_info.get("total")
         params_b = round(float(p_total) / 1e9, 2) if p_total else round(total_bytes / 2e9, 2)
-
-        tags = meta.get("tags") or []
-        lic = next((t.split("license:", 1)[1] for t in tags if isinstance(t, str) and t.startswith("license:")), "Unknown")
 
         return {
             "source": "hf",
@@ -985,6 +1278,7 @@ class ModelLibraryManager:
             "fit": self._compute_fit(ram_gb, hw),
             "compatible": compatible,
             "compat_note": compat_note,
+            "is_gguf": False,
             "files": sorted(files, key=lambda x: -x["size_bytes"]),
             "files_count": len(files),
             **arch_specs,
@@ -1121,14 +1415,20 @@ class ModelLibraryManager:
         source: str = "hf",
         repo_id: Optional[str] = None,
         token: Optional[str] = None,
+        quant: Optional[str] = None,
     ) -> Dict[str, Any]:
         # Resolve curated or custom entry
-        entry = self.resolve_entry(model_id) if model_id else None
+        entry = self.resolve_entry(model_id) if (model_id and not quant) else None
+        if entry is None and model_id and quant:
+            cand = self.resolve_entry(model_id)
+            if cand and str(cand.get("gguf_quant") or "").lower() == quant.strip().lower():
+                entry = cand
         if entry is None and repo_id:
-            inspected = self.inspect_remote(repo_id, source_hint=source, token=token)
+            inspected = self.inspect_remote(repo_id, source_hint=source, token=token, quant=quant)
             if not inspected.get("compatible"):
                 return {"status": "incompatible", "message": inspected.get("compat_note"), "inspection": inspected}
-            mid = model_id or inspected["id"]
+            mid = inspected["id"] if quant else (model_id or inspected["id"])
+            is_gg = inspected.get("engine_type") == "gguf"
             entry = {
                 "id": mid,
                 "name": inspected["name"],
@@ -1137,6 +1437,7 @@ class ModelLibraryManager:
                 "repo_id": inspected["repo_id"],
                 "github_repo": inspected.get("github_repo"),
                 "local_dir": inspected["local_dir"],
+                "gguf_quant": inspected.get("selected_quant"),
                 "verified": False,
                 "arch_family": inspected.get("arch_family", "Dense"),
                 "engine_type": inspected.get("engine_type", "universal_hf"),
@@ -1154,11 +1455,16 @@ class ModelLibraryManager:
                 "format": inspected.get("quantization") or "BF16 Safetensors",
                 "disk_gb": inspected.get("disk_gb", 0),
                 "ram_gb": inspected.get("ram_gb", 0),
+                "est_tok_s_m4": 48.0 if is_gg else None,
                 "license": inspected.get("license", "Unknown"),
                 "languages": ["Multi"],
-                "tags": [inspected["source"], "custom"],
+                "tags": ([inspected["source"], "gguf", "custom"] if is_gg else [inspected["source"], "custom"]),
                 "summary": inspected.get("description") or f"Загружена из {inspected['source'].upper()}: {inspected['repo_id']}",
-                "features_3d": ["Attention + Sinks", "GQA", "RoPE", "Logit Lens", "RAG & KV-Cache", "Fault Lab"],
+                "features_3d": (
+                    ["GGUF Metal GPU", "Real Top-8 Logprobs", "RoPE", "RAG & KV-Cache", "Fault Lab"]
+                    if is_gg
+                    else ["Attention + Sinks", "GQA", "RoPE", "Logit Lens", "RAG & KV-Cache", "Fault Lab"]
+                ),
                 "_download_files": inspected.get("files", []),
             }
             with self._lock:
@@ -1268,7 +1574,7 @@ class ModelLibraryManager:
                     hdrs["Authorization"] = f"Bearer {eff_tok}"
             else:
                 if not files:
-                    insp = self._inspect_hf(repo_id, token=token)
+                    insp = self._inspect_hf(repo_id, token=token, quant=entry.get("gguf_quant"))
                     files = insp.get("files") or []
                 eff_tok = (token or os.environ.get("HF_TOKEN") or "").strip()
                 if eff_tok:
@@ -1370,10 +1676,10 @@ class ModelLibraryManager:
             with self._lock:
                 j = self.download_jobs[mid]
                 j["status"] = "verifying"
-                j["current_file"] = "Проверка целостности весов и config.json..."
+                j["current_file"] = "Проверка целостности весов..."
 
             # Flatten nested directory if GitHub archive unpacked into a single subfolder
-            if not (dest_dir / "config.json").exists():
+            if not (dest_dir / "config.json").exists() and not check_gguf_dir_complete(dest_dir):
                 for sub_cfg in dest_dir.rglob("config.json"):
                     sub_dir = sub_cfg.parent
                     if sub_dir != dest_dir:
@@ -1383,7 +1689,7 @@ class ModelLibraryManager:
                                 shutil.move(str(child), str(dst))
                         break
 
-            # Refresh custom model specs from actual downloaded config.json
+            # Refresh custom model specs from actual downloaded config.json or GGUF header
             real_specs = read_local_config_specs(dest_dir)
             if real_specs and mid in self.custom_models:
                 with self._lock:
@@ -1402,7 +1708,7 @@ class ModelLibraryManager:
                     j["eta_sec"] = 0
                     j["current_file"] = "Готово к подключению в 3D"
             else:
-                raise RuntimeError("Файлы скачаны, но config.json / .safetensors / tokenizer.json не полны")
+                raise RuntimeError("Файлы скачаны, но веса (.safetensors / .gguf) или метаданные не полны")
 
         except Exception as exc:
             with self._lock:

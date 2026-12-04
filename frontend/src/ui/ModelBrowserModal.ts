@@ -15,7 +15,7 @@ import type {
 } from '../types';
 
 type BrowserTab = 'catalog' | 'installed' | 'hf' | 'github';
-type CatalogFilter = 'all' | 'moe' | 'looped' | 'dense' | 'reasoning_code' | 'github' | 'small';
+type CatalogFilter = 'all' | 'gguf' | 'moe' | 'looped' | 'dense' | 'reasoning_code' | 'github' | 'small';
 type SortKey = 'default' | 'size_asc' | 'size_desc' | 'speed_desc';
 
 export interface ModelBrowserCallbacks {
@@ -172,7 +172,11 @@ export class ModelBrowserModal {
     if (this.tab === 'installed') {
       list = list.filter((m) => m.installed || Boolean(m.download && m.download.status === 'downloading'));
     } else if (this.tab === 'catalog') {
-      if (this.filter === 'moe') {
+      if (this.filter === 'gguf') {
+        list = list.filter(
+          (m) => m.engine_type === 'gguf' || (m.format || '').toLowerCase().includes('gguf') || (m.tags || []).includes('gguf'),
+        );
+      } else if (this.filter === 'moe') {
         list = list.filter((m) => m.arch_family.toLowerCase().includes('moe'));
       } else if (this.filter === 'looped') {
         list = list.filter((m) => m.arch_family.toLowerCase().includes('loop'));
@@ -268,6 +272,7 @@ export class ModelBrowserModal {
               ${(
                 [
                   ['all', 'Все'],
+                  ['gguf', 'GGUF'],
                   ['moe', 'MoE'],
                   ['looped', 'Looped'],
                   ['dense', 'Dense'],
@@ -295,7 +300,7 @@ export class ModelBrowserModal {
             <div class="mb-subbar">
               <div class="mb-filters">
                 ${(this.tab === 'hf'
-                  ? ['Qwen3', 'DeepSeek-R1', 'OLMoE', 'SmolLM2', 'Phi-4', 'Mistral']
+                  ? ['unsloth/Qwen4-35B-A3B-GGUF', 'Qwen3', 'DeepSeek-R1', 'OLMoE', 'SmolLM2', 'Phi-4']
                   : ['QwenLM/Qwen3', 'deepseek-ai/DeepSeek-R1', 'allenai/OLMoE', 'huggingface/smollm']
                 )
                   .map((q) => `<button class="mb-filter-link" data-mb-quickq="${this.esc(q)}">${this.esc(q)}</button>`)
@@ -457,13 +462,13 @@ export class ModelBrowserModal {
     }
   }
 
-  private async runRemoteInspect(ref: string, source: 'auto' | 'hf' | 'github'): Promise<void> {
+  private async runRemoteInspect(ref: string, source: 'auto' | 'hf' | 'github', quant?: string): Promise<void> {
     this.selectedRemoteRef = ref;
     this.inspectLoading = true;
-    this.inspectedRemote = null;
+    if (!quant) this.inspectedRemote = null;
     this.renderDynamicPanels();
     try {
-      this.inspectedRemote = await inspectRemoteModel(ref, source, this.remoteToken || undefined);
+      this.inspectedRemote = await inspectRemoteModel(ref, source, this.remoteToken || undefined, quant);
     } catch (err) {
       this.inspectedRemote = {
         source: source === 'github' ? 'github' : 'hf',
@@ -516,7 +521,7 @@ export class ModelBrowserModal {
             <div class="mb-row ${isSel ? 'selected' : ''}" data-remote-ref="${this.esc(r.repo_id)}" data-remote-src="${r.source}">
               <div class="mb-row-line1">
                 <span class="mb-row-name">${this.esc(r.name)}</span>
-                <span class="mb-row-state">${r.source === 'hf' ? 'HF' : 'GH'}</span>
+                <span class="mb-row-state">${r.has_gguf ? '<span class="c-gguf">GGUF</span>' : r.source === 'hf' ? 'HF' : 'GH'}</span>
               </div>
               <div class="mb-row-line2">${this.esc(r.publisher)} · ${stat}</div>
             </div>
@@ -555,11 +560,13 @@ export class ModelBrowserModal {
       const srcTag = m.source === 'hf' ? 'HF' : m.source === 'github' ? 'GitHub' : 'Local';
       const archCls = m.arch_family.toLowerCase().includes('loop')
         ? 'c-loop'
-        : m.arch_family.toLowerCase().includes('moe')
-          ? 'c-moe'
-          : ['Reasoning', 'Code'].includes(m.arch_family)
-            ? 'c-reason'
-            : 'c-dense';
+        : m.engine_type === 'gguf' || m.arch_family.toLowerCase().includes('gguf')
+          ? 'c-gguf'
+          : m.arch_family.toLowerCase().includes('moe')
+            ? 'c-moe'
+            : ['Reasoning', 'Code'].includes(m.arch_family)
+              ? 'c-reason'
+              : 'c-dense';
       const srcCls = m.source === 'hf' ? 'c-hf' : m.source === 'github' ? 'c-gh' : 'c-loc';
       const fitCls = `fit-${m.fit.level}`;
       const metaParts = [
@@ -785,6 +792,11 @@ export class ModelBrowserModal {
               <button class="mb-btn primary" id="mb-act-download">
                 Скачать${m.disk_gb ? ` (${m.disk_gb.toFixed(2)} ГБ)` : ''}
               </button>
+              ${
+                m.engine_type === 'gguf' && m.repo_id
+                  ? `<button class="mb-btn" id="mb-act-all-quants" title="Выбрать другой квант (Q3/Q4/Q5/Q6/Q8) из этого репозитория">Другие кванты →</button>`
+                  : ''
+              }
               ${dl?.status === 'error' ? `<span class="mb-text-err">${this.esc(dl.error || '')}</span>` : ''}
             </div>
           `;
@@ -831,9 +843,18 @@ export class ModelBrowserModal {
         source: m.source,
         repo_id: m.repo_id,
         token: this.remoteToken || undefined,
+        quant: m.gguf_quant || undefined,
       });
       this.actionFeedback = res.message || (res.status === 'started' ? '' : res.status);
       await this.refreshLibrary(false);
+    });
+
+    document.getElementById('mb-act-all-quants')?.addEventListener('click', () => {
+      if (!m.repo_id) return;
+      this.tab = 'hf';
+      this.remoteQuery = m.repo_id;
+      this.renderToolbar();
+      this.runRemoteInspect(m.repo_id, 'hf', m.gguf_quant || undefined);
     });
 
     document.getElementById('mb-act-cancel')?.addEventListener('click', async () => {
@@ -903,10 +924,39 @@ export class ModelBrowserModal {
     }
 
     const existingMatch = this.library?.models.find(
-      (m) => m.repo_id.toLowerCase() === (r.repo_id || '').toLowerCase() || m.id === r.id,
+      (m) =>
+        m.id === r.id ||
+        (!r.is_gguf && m.repo_id.toLowerCase() === (r.repo_id || '').toLowerCase()),
     );
     const activeDl = existingMatch?.download;
     const isDl = activeDl && ['queued', 'downloading', 'verifying'].includes(activeDl.status);
+
+    const quantsHtml =
+      r.is_gguf && r.gguf_quants && r.gguf_quants.length > 0
+        ? `
+          <div class="mb-section-label">КВАНТЫ GGUF (${r.gguf_quants.length}) · ВЫБРАНО: ${this.esc(r.selected_quant || '')}</div>
+          <div class="mb-quant-list">
+            ${r.gguf_quants
+              .map((q) => {
+                const isSelQ = q.quant === r.selected_quant;
+                return `
+                  <button class="mb-quant-row ${isSelQ ? 'selected' : ''}" data-select-quant="${this.esc(q.quant)}">
+                    <span class="mb-quant-name">
+                      <span class="c-gguf">${this.esc(q.quant)}</span>
+                      ${q.recommended ? `<span class="mb-quant-rec">рек.</span>` : ''}
+                    </span>
+                    <span class="mb-quant-meta">
+                      <i class="mb-fit-dot fit-${q.fit.level}" title="${this.esc(q.fit.label)}"></i>
+                      <span>${q.disk_gb.toFixed(2)} ГБ</span>
+                      <span class="mb-muted">· ~${q.ram_gb.toFixed(1)} ГБ RAM${q.files_count > 1 ? ` · ${q.files_count} ч.` : ''}</span>
+                    </span>
+                  </button>
+                `;
+              })
+              .join('')}
+          </div>
+        `
+        : '';
 
     const linkedHtml =
       r.linked_hf_repos && r.linked_hf_repos.length > 0
@@ -974,11 +1024,13 @@ export class ModelBrowserModal {
             : isDl && activeDl
               ? `<span class="mb-inline-status">Загрузка: ${activeDl.pct}% · ${activeDl.speed_mbps.toFixed(1)} МБ/с</span>`
               : r.compatible
-                ? `<button class="mb-btn primary" id="mb-remote-download">Скачать (${(r.disk_gb || 0).toFixed(2)} ГБ)</button>`
+                ? `<button class="mb-btn primary" id="mb-remote-download">Скачать${r.selected_quant ? ` ${this.esc(r.selected_quant)}` : ''} (${(r.disk_gb || 0).toFixed(2)} ГБ)</button>`
                 : ''
         }
       </div>
       ${this.actionFeedback ? `<div class="mb-feedback">${this.esc(this.actionFeedback)}</div>` : ''}
+
+      ${quantsHtml}
 
       ${
         r.layers || r.d_model
@@ -1012,9 +1064,20 @@ export class ModelBrowserModal {
         source: r.source,
         repo_id: r.repo_id,
         token: this.remoteToken || undefined,
+        quant: r.selected_quant || undefined,
       });
       this.actionFeedback = res.message || (res.status === 'started' ? '' : res.status);
       await this.refreshLibrary(false);
+    });
+
+    pane.querySelectorAll<HTMLButtonElement>('[data-select-quant]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const q = btn.dataset.selectQuant || '';
+        if (q && r.repo_id && q !== r.selected_quant) {
+          this.actionFeedback = '';
+          this.runRemoteInspect(r.repo_id, 'hf', q);
+        }
+      });
     });
 
     document.getElementById('mb-remote-load')?.addEventListener('click', async () => {

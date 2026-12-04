@@ -203,11 +203,12 @@ export async function inspectRemoteModel(
   ref: string,
   source: 'auto' | 'hf' | 'github' = 'auto',
   token?: string,
+  quant?: string,
 ): Promise<RemoteInspectResponse> {
   const res = await fetch('/api/models/inspect', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ ref, source, token: token || null }),
+    body: JSON.stringify({ ref, source, token: token || null, quant: quant || null }),
   });
   if (!res.ok) throw new Error(`Inspect error: ${res.status}`);
   return res.json();
@@ -218,6 +219,7 @@ export async function startModelDownload(params: {
   source?: string;
   repo_id?: string;
   token?: string;
+  quant?: string;
 }): Promise<{ status: string; job?: ModelDownloadJob; message?: string }> {
   const res = await fetch('/api/models/download', {
     method: 'POST',
