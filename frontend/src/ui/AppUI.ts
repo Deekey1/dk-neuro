@@ -791,7 +791,21 @@ export class AppUI {
     const qStat = this.info.qwen_status;
     const inkStat = this.info.inkling_status;
     const activeDls = this.libraryCache?.active_downloads ?? [];
-    const primaryDl = activeDls[0];
+    const dlAggBytesTotal = activeDls.reduce((s, j) => s + Math.max(0, j.bytes_total || 0), 0);
+    const dlAggBytesDone = activeDls.reduce((s, j) => s + Math.max(0, j.bytes_done || 0), 0);
+    const dlAggPct =
+      dlAggBytesTotal > 0
+        ? Math.min(99, Math.round((100 * dlAggBytesDone) / dlAggBytesTotal))
+        : activeDls.length > 0
+          ? Math.round(activeDls.reduce((s, j) => s + j.pct, 0) / activeDls.length)
+          : 0;
+    const dlAggSpeed = activeDls.reduce((s, j) => s + (j.speed_mbps || 0), 0);
+    const modelsBtnLabel =
+      activeDls.length > 1
+        ? `Модели · ${activeDls.length}↓ ${dlAggPct}% · ${dlAggSpeed.toFixed(1)} МБ/с`
+        : activeDls.length === 1
+          ? `Модели · ${dlAggPct}% · ${dlAggSpeed.toFixed(1)} МБ/с`
+          : 'Модели';
     let modelBtnLabel = '+ Загрузить (.pt)';
     let modelBtnOn = false;
     if (this.isSwitchingModel) {
@@ -871,7 +885,7 @@ export class AppUI {
             ${dynamicModelItemsHtml}
           </div>
           <button class="model-menu-lib-btn" id="btn-open-library-from-menu">
-            📦 Библиотека и загрузчик (HF / GitHub)...
+            Библиотека моделей (HF / GitHub)...
           </button>
         </div>
       `
@@ -974,8 +988,8 @@ export class AppUI {
           </button>
           ${modelMenuHtml}
         </div>
-        <button class="top-action-btn ${primaryDl ? 'active' : ''}" id="btn-open-model-browser" title="Браузер и загрузчик моделей (Hugging Face + GitHub)">
-          ${primaryDl ? `⬇ ${primaryDl.pct}% · ${primaryDl.speed_mbps.toFixed(1)} МБ/с` : 'Модели'}
+        <button class="top-action-btn ${activeDls.length > 0 ? 'active' : ''}" id="btn-open-model-browser" title="Браузер и загрузчик моделей (Hugging Face + GitHub)">
+          ${modelsBtnLabel}
         </button>
         <div class="vis-menu-wrap">
           <button class="top-action-btn ${this.showVisMenu || enabledCount < allVisItems.length ? 'active' : ''}" id="btn-toggle-vismenu" title="Включить или отключить отдельные 3D-блоки">
