@@ -171,6 +171,18 @@ export async function postSwitchModel(target: string): Promise<{
   return res.json();
 }
 
+export async function postUnloadModel(): Promise<{
+  status: string;
+  previous_model_id?: string;
+  previous_profile?: string;
+  active_profile?: string;
+  active_model_id?: string;
+}> {
+  const res = await fetch('/api/model/unload', { method: 'POST' });
+  if (!res.ok) throw new Error(`Unload model error: ${res.status}`);
+  return res.json();
+}
+
 export async function fetchModelsLibrary(): Promise<ModelsLibraryResponse> {
   const res = await fetch('/api/models/library');
   if (!res.ok) throw new Error(`Library error: ${res.status}`);

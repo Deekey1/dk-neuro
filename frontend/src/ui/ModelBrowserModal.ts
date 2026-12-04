@@ -20,8 +20,11 @@ type SortKey = 'default' | 'size_asc' | 'size_desc' | 'speed_desc';
 
 export interface ModelBrowserCallbacks {
   onSelectModelToLoad: (modelId: string, modelName: string) => Promise<void>;
+  onUnloadModel: () => Promise<void>;
   onLibraryChanged: (lib: ModelsLibraryResponse) => void;
 }
+
+const EJECT_SVG = `<svg class="eject-ico" viewBox="0 0 12 12" width="10" height="10" aria-hidden="true"><path d="M6 2L11 7.2H1L6 2ZM1 9H11V10.5H1V9Z" fill="currentColor"/></svg>`;
 
 export class ModelBrowserModal {
   private overlayEl: HTMLDivElement;
@@ -51,6 +54,7 @@ export class ModelBrowserModal {
   private dismissedJobs = new Set<string>();
 
   private switchingId: string | null = null;
+  private unloading = false;
   private actionFeedback = '';
   private pollTimer: number | null = null;
 
@@ -569,12 +573,12 @@ export class ModelBrowserModal {
 
       const diskLabel = `${(m.disk_used_gb || m.disk_gb || 0).toFixed(1)} ГБ`;
       const stateHtml = m.active
-        ? `<span class="mb-row-state is-active"><i class="mb-dot-on"></i>Активна</span>`
+        ? `<span class="mb-row-state is-active"><i class="mb-dot-on"></i>Активна</span><button class="mb-quick-eject" data-quick-eject="${this.esc(m.id)}" title="Выгрузить модель из памяти (Eject)" ${this.switchingId || this.unloading ? 'disabled' : ''}>${EJECT_SVG} Eject</button>`
         : isDl && dl
           ? `<span class="mb-row-state is-dl">${dl.pct}%</span>`
           : m.installed
             ? showQuickLoad
-              ? `<span class="mb-row-state is-ready"><i class="mb-dot-dl"></i>${diskLabel}</span><button class="mb-quick-load" data-quick-load="${this.esc(m.id)}" data-quick-name="${this.esc(m.name)}" ${this.switchingId ? 'disabled' : ''}>${this.switchingId === m.id ? '...' : 'Запуск'}</button>`
+              ? `<span class="mb-row-state is-ready"><i class="mb-dot-dl"></i>${diskLabel}</span><button class="mb-quick-load" data-quick-load="${this.esc(m.id)}" data-quick-name="${this.esc(m.name)}" ${this.switchingId || this.unloading ? 'disabled' : ''}>${this.switchingId === m.id ? '...' : 'Запуск'}</button>`
               : `<span class="mb-row-state is-ready"><i class="mb-dot-dl"></i>Скачана · ${diskLabel}</span>`
             : `<span class="mb-row-state">${m.disk_gb ? `${m.disk_gb.toFixed(1)} ГБ` : '—'}</span>`;
 
@@ -645,6 +649,30 @@ export class ModelBrowserModal {
         this.actionFeedback = '';
         this.renderListPane();
         this.renderDetailPane();
+      });
+    });
+
+    pane.querySelectorAll<HTMLButtonElement>('[data-quick-eject]').forEach((btn) => {
+      btn.addEventListener('click', async (e) => {
+        e.stopPropagation();
+        if (this.switchingId || this.unloading) return;
+        this.unloading = true;
+        this.actionFeedback = 'Выгрузка модели из GPU/RAM...';
+        this.renderListPane();
+        this.renderDetailPane();
+        try {
+          await this.callbacks.onUnloadModel();
+          this.actionFeedback = 'Модель выгружена — память освобождена.';
+          await this.refreshLibrary(false);
+        } catch (err) {
+          this.actionFeedback = `Ошибка выгрузки: ${String(err)}`;
+        } finally {
+          this.unloading = false;
+          if (this.isOpen) {
+            this.renderListPane();
+            this.renderDetailPane();
+          }
+        }
       });
     });
 
@@ -719,7 +747,14 @@ export class ModelBrowserModal {
     ].join(' · ');
 
     const actionsHtml = m.active
-      ? `<div class="mb-action-row"><span class="mb-inline-status"><i class="mb-dot-on"></i>Активна в 3D-лаборатории</span></div>`
+      ? `
+        <div class="mb-action-row">
+          <span class="mb-inline-status"><i class="mb-dot-on"></i>Активна в 3D-лаборатории</span>
+          <button class="mb-btn subtle-danger mb-eject-btn" id="mb-act-eject" ${this.unloading || isSwitchingThis ? 'disabled' : ''}>
+            ${EJECT_SVG} ${this.unloading ? 'Выгрузка...' : 'Eject (выгрузить)'}
+          </button>
+        </div>
+      `
       : m.installed
         ? `
           <div class="mb-action-row">
@@ -804,6 +839,27 @@ export class ModelBrowserModal {
     document.getElementById('mb-act-cancel')?.addEventListener('click', async () => {
       await cancelModelDownload(m.id);
       await this.refreshLibrary(false);
+    });
+
+    document.getElementById('mb-act-eject')?.addEventListener('click', async () => {
+      if (this.unloading || this.switchingId) return;
+      this.unloading = true;
+      this.actionFeedback = 'Выгрузка модели из GPU/RAM...';
+      this.renderListPane();
+      this.renderDetailPane();
+      try {
+        await this.callbacks.onUnloadModel();
+        this.actionFeedback = 'Модель выгружена — память освобождена.';
+        await this.refreshLibrary(false);
+      } catch (err) {
+        this.actionFeedback = `Ошибка выгрузки: ${String(err)}`;
+      } finally {
+        this.unloading = false;
+        if (this.isOpen) {
+          this.renderListPane();
+          this.renderDetailPane();
+        }
+      }
     });
 
     document.getElementById('mb-act-load')?.addEventListener('click', async () => {

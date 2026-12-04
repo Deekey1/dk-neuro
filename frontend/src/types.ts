@@ -1,6 +1,7 @@
 export interface DKNeuroConfig {
   model_name: string;
   model_id?: string;
+  unloaded?: boolean;
   is_looped?: boolean;
   is_moe?: boolean;
   vocab_size: number;
@@ -395,6 +396,8 @@ export interface ModelInfoResponse {
   device: string;
   active_profile?: string;
   active_model_id?: string;
+  switching?: boolean;
+  switching_target?: string | null;
   has_ultra_checkpoint?: boolean;
   qwen_status?: {
     ready: boolean;

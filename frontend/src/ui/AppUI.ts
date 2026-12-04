@@ -5,6 +5,7 @@ import {
   postRestoreModel,
   postSingleTrainStep,
   postSwitchModel,
+  postUnloadModel,
   streamGenerateTrace,
   TrainSocket,
 } from '../api';
@@ -195,6 +196,10 @@ export class AppUI {
     label: 'Память диалога и KV-Cache',
   };
   private userPinnedInspector = false;
+  private inspectorWidth = 336;
+  private inspectorCollapsed = false;
+  private inspectorBodyEl!: HTMLElement;
+  private inspectorExpandBtnEl!: HTMLButtonElement;
 
   // Training state
   private trainSocket = new TrainSocket();
@@ -237,7 +242,18 @@ export class AppUI {
       <div class="viewport-3d" id="viewport-3d"></div>
       <header class="topbar" id="topbar"></header>
       <aside class="side-panel left-panel" id="left-panel"></aside>
-      <aside class="side-panel right-panel" id="right-panel"></aside>
+      <aside class="side-panel right-panel" id="right-panel">
+        <div class="inspector-resizer" id="inspector-resizer" title="Потяните, чтобы изменить ширину инспектора (двойной клик — сброс)"></div>
+        <div class="inspector-topbar">
+          <span class="inspector-topbar-label">Инспектор и подсказки</span>
+          <button class="inspector-collapse-btn" id="btn-collapse-inspector" title="Свернуть правое окно с подсказками">»</button>
+        </div>
+        <div class="inspector-scroll-body" id="inspector-scroll-body"></div>
+      </aside>
+      <button class="inspector-expand-tab" id="btn-expand-inspector" title="Показать правое окно с подсказками">
+        <span class="inspector-expand-arrow">«</span>
+        <span class="inspector-expand-text">Подсказки</span>
+      </button>
       <section class="bottom-dock" id="bottom-dock">
         <div id="bottom-timeline-zone"></div>
       </section>
@@ -248,8 +264,11 @@ export class AppUI {
     this.topBarEl = document.getElementById('topbar')!;
     this.leftPanelEl = document.getElementById('left-panel')!;
     this.rightPanelEl = document.getElementById('right-panel')!;
+    this.inspectorBodyEl = document.getElementById('inspector-scroll-body')!;
+    this.inspectorExpandBtnEl = document.getElementById('btn-expand-inspector') as HTMLButtonElement;
     this.bottomTimelineEl = document.getElementById('bottom-timeline-zone')!;
     this.sliderCardEl = document.getElementById('slider-hover-card') as HTMLDivElement;
+    this.setupInspectorControls();
     this.setupSliderHoverCardEvents();
 
     this.scene = new NeuroScene(viewport, (el) => {
@@ -287,6 +306,9 @@ export class AppUI {
     this.modelBrowser = new ModelBrowserModal({
       onSelectModelToLoad: async (modelId, modelName) => {
         await this.switchModelTo(modelId, modelName);
+      },
+      onUnloadModel: async () => {
+        await this.unloadActiveModel();
       },
       onLibraryChanged: (lib) => {
         this.libraryCache = lib;
@@ -352,11 +374,149 @@ export class AppUI {
     }, 6000);
   }
 
+  private clampInspectorWidth(w: number): number {
+    const maxW = Math.max(340, Math.min(720, Math.round(window.innerWidth * 0.58)));
+    return Math.max(250, Math.min(maxW, Math.round(w)));
+  }
+
+  private applyInspectorLayout(): void {
+    if (!this.rightPanelEl) return;
+    this.inspectorWidth = this.clampInspectorWidth(this.inspectorWidth);
+    this.rightPanelEl.style.setProperty('--inspector-w', `${this.inspectorWidth}px`);
+    this.rightPanelEl.classList.toggle('is-collapsed', this.inspectorCollapsed);
+    if (this.inspectorExpandBtnEl) {
+      this.inspectorExpandBtnEl.classList.toggle('visible', this.inspectorCollapsed);
+      this.inspectorExpandBtnEl.title = this.inspected.label
+        ? `Показать подсказки (${this.inspected.label})`
+        : 'Показать правое окно с подсказками';
+    }
+  }
+
+  private setInspectorCollapsed(collapsed: boolean): void {
+    this.inspectorCollapsed = collapsed;
+    try {
+      window.localStorage.setItem('dk_neuro_inspector_collapsed', collapsed ? '1' : '0');
+    } catch {
+      // ignore storage errors
+    }
+    this.applyInspectorLayout();
+  }
+
+  private setupInspectorControls(): void {
+    try {
+      const savedW = Number(window.localStorage.getItem('dk_neuro_inspector_w'));
+      if (Number.isFinite(savedW) && savedW >= 250) {
+        this.inspectorWidth = savedW;
+      }
+      this.inspectorCollapsed = window.localStorage.getItem('dk_neuro_inspector_collapsed') === '1';
+    } catch {
+      // ignore storage errors
+    }
+    this.applyInspectorLayout();
+
+    const resizer = document.getElementById('inspector-resizer');
+    const collapseBtn = document.getElementById('btn-collapse-inspector');
+
+    collapseBtn?.addEventListener('click', () => {
+      this.setInspectorCollapsed(true);
+    });
+    this.inspectorExpandBtnEl?.addEventListener('click', () => {
+      this.setInspectorCollapsed(false);
+    });
+
+    resizer?.addEventListener('dblclick', () => {
+      this.inspectorWidth = 336;
+      try {
+        window.localStorage.setItem('dk_neuro_inspector_w', '336');
+      } catch {
+        // ignore
+      }
+      this.applyInspectorLayout();
+    });
+
+    resizer?.addEventListener('pointerdown', (e) => {
+      if (e.button !== 0 || this.inspectorCollapsed) return;
+      e.preventDefault();
+      const startX = e.clientX;
+      const startW = this.inspectorWidth;
+      this.rightPanelEl.classList.add('is-resizing');
+      resizer.classList.add('dragging');
+      document.body.classList.add('is-col-resizing');
+
+      const onMove = (ev: PointerEvent) => {
+        const dx = startX - ev.clientX;
+        this.inspectorWidth = this.clampInspectorWidth(startW + dx);
+        this.rightPanelEl.style.setProperty('--inspector-w', `${this.inspectorWidth}px`);
+      };
+
+      const onUp = () => {
+        window.removeEventListener('pointermove', onMove);
+        window.removeEventListener('pointerup', onUp);
+        window.removeEventListener('pointercancel', onUp);
+        this.rightPanelEl.classList.remove('is-resizing');
+        resizer.classList.remove('dragging');
+        document.body.classList.remove('is-col-resizing');
+        try {
+          window.localStorage.setItem('dk_neuro_inspector_w', String(this.inspectorWidth));
+        } catch {
+          // ignore
+        }
+      };
+
+      window.addEventListener('pointermove', onMove);
+      window.addEventListener('pointerup', onUp);
+      window.addEventListener('pointercancel', onUp);
+    });
+
+    window.addEventListener('resize', () => {
+      this.applyInspectorLayout();
+    });
+  }
+
+  private autoResizeChatInput(el?: HTMLTextAreaElement | null): void {
+    const ta = el ?? (document.getElementById('ag-chat-inp') as HTMLTextAreaElement | null);
+    if (!ta) return;
+    ta.style.height = 'auto';
+    const maxH = 210;
+    const nextH = Math.min(maxH, Math.max(34, ta.scrollHeight));
+    ta.style.height = `${nextH}px`;
+    ta.style.overflowY = ta.scrollHeight > maxH ? 'auto' : 'hidden';
+  }
+
+  private async unloadActiveModel(): Promise<void> {
+    if (this.isSwitchingModel) return;
+    this.stopGeneration();
+    this.scene.clearSelection(false);
+    this.isSwitchingModel = true;
+    this.showModelMenu = false;
+    this.statusNotice = 'Выгрузка модели из GPU / Unified RAM...';
+    this.renderTopBar();
+    this.renderLeftPanel();
+
+    try {
+      await postUnloadModel();
+      this.info = await fetchModelInfo();
+      this.trace = null;
+      this.statusNotice = 'Модель выгружена — память GPU/RAM освобождена.';
+      await this.modelBrowser?.refreshLibrary(true);
+    } catch (err) {
+      this.statusNotice = `Ошибка выгрузки модели: ${String(err)}`;
+    } finally {
+      this.isSwitchingModel = false;
+      this.renderTopBar();
+      this.renderLeftPanel();
+      this.renderInspector();
+      this.renderBottomDock();
+    }
+  }
+
   private async switchModelTo(target: string, displayName?: string): Promise<void> {
     if (this.isSwitchingModel) return;
     const curId = (
-      this.info.active_model_id ||
-      (this.info.active_profile === 'inkling2' ? 'inkling-2-mini' : 'qwen3-30b-a3b')
+      this.info.active_profile === 'unloaded'
+        ? ''
+        : this.info.active_model_id ||
+          (this.info.active_profile === 'inkling2' ? 'inkling-2-mini' : 'qwen3-30b-a3b')
     ).toLowerCase();
     const tgtNorm = target.toLowerCase();
     if (
@@ -419,9 +579,10 @@ export class AppUI {
     this.isPlaying = false;
 
     if (source === 'scene') {
-      const sideInp = document.getElementById('ag-chat-inp') as HTMLInputElement | null;
+      const sideInp = document.getElementById('ag-chat-inp') as HTMLTextAreaElement | null;
       if (sideInp && document.activeElement !== sideInp) {
         sideInp.value = liveText;
+        this.autoResizeChatInput(sideInp);
       }
     } else {
       const display3D = liveText.length > 0 ? liveText : this.lastSubmittedPrompt;
@@ -500,6 +661,14 @@ export class AppUI {
   private async runPrompt(prompt: string, isRerun = false): Promise<void> {
     const cleanPrompt = prompt.trim();
     if (!cleanPrompt) return;
+
+    if (this.info.active_profile === 'unloaded' || this.info.model_config.unloaded) {
+      this.statusNotice = 'Модель выгружена — выберите модель в верхнем меню или в «Модели».';
+      this.showModelMenu = true;
+      this.renderTopBar();
+      this.renderLeftPanel();
+      return;
+    }
 
     if (this.genAbortCtrl) {
       this.genAbortCtrl.abort();
@@ -769,24 +938,32 @@ export class AppUI {
     const cfgAny = this.info.model_config as unknown as Record<string, number | undefined>;
     const nRawExp = cfgAny.n_raw_experts ?? this.info.model_config.n_experts;
     const nRawLayers = cfgAny.n_raw_layers ?? this.info.model_config.n_layers;
-    const isInkling = this.info.active_profile === 'inkling2' || this.info.model_config.is_looped;
-    const isUniversal = this.info.active_profile === 'universal_hf';
-    const isQwen3 = !isInkling && !isUniversal && nRawExp >= 100;
+    const isUnloaded = this.info.active_profile === 'unloaded' || Boolean(this.info.model_config.unloaded);
+    const isNativeLoaded =
+      !isUnloaded &&
+      (this.info.active_profile === 'qwen_moe' ||
+        this.info.active_profile === 'inkling2' ||
+        this.info.active_profile === 'universal_hf');
+    const isInkling = !isUnloaded && (this.info.active_profile === 'inkling2' || this.info.model_config.is_looped);
+    const isUniversal = !isUnloaded && this.info.active_profile === 'universal_hf';
+    const isQwen3 = !isUnloaded && !isInkling && !isUniversal && nRawExp >= 100;
     const shortModelTitle = this.info.model_config.model_name
       .replace(/^DK NEURO ·\s*/i, '')
       .replace(/\s*\([^)]*\)\s*$/, '')
       .slice(0, 24);
-    const profTag = isInkling
-      ? 'INKLING-2 · LOOP 3×12'
-      : isUniversal
-        ? shortModelTitle.toUpperCase()
-        : this.info.active_profile === 'qwen_moe'
-          ? isQwen3
-            ? 'QWEN3-MoE'
-            : 'QWEN1.5-MoE'
-          : this.info.active_profile === 'ultra'
-            ? 'ULTRA'
-            : 'BASE';
+    const profTag = isUnloaded
+      ? 'НЕТ МОДЕЛИ'
+      : isInkling
+        ? 'INKLING-2 · LOOP 3×12'
+        : isUniversal
+          ? shortModelTitle.toUpperCase()
+          : this.info.active_profile === 'qwen_moe'
+            ? isQwen3
+              ? 'QWEN3-MoE'
+              : 'QWEN1.5-MoE'
+            : this.info.active_profile === 'ultra'
+              ? 'ULTRA'
+              : 'BASE';
 
     const qStat = this.info.qwen_status;
     const inkStat = this.info.inkling_status;
@@ -809,8 +986,11 @@ export class AppUI {
     let modelBtnLabel = '+ Загрузить (.pt)';
     let modelBtnOn = false;
     if (this.isSwitchingModel) {
-      modelBtnLabel = '⟳ Переключение GPU...';
+      modelBtnLabel = '⟳ GPU...';
       modelBtnOn = true;
+    } else if (isUnloaded) {
+      modelBtnLabel = '○ Нет модели ▾';
+      modelBtnOn = false;
     } else if (isInkling) {
       modelBtnLabel = `⟳ Inkling-2-Mini (3×12) ▾`;
       modelBtnOn = true;
@@ -827,6 +1007,8 @@ export class AppUI {
       modelBtnLabel = '● ULTRA 28M (6L)';
       modelBtnOn = true;
     }
+
+    const ejectIconSvg = `<svg class="eject-ico" viewBox="0 0 12 12" width="10" height="10" aria-hidden="true"><path d="M6 2L11 7.2H1L6 2ZM1 9H11V10.5H1V9Z" fill="currentColor"/></svg>`;
 
     const installedLibModels = (this.libraryCache?.models ?? []).filter((m) => m.installed);
     const dynamicModelItemsHtml =
@@ -884,6 +1066,15 @@ export class AppUI {
           <div class="model-menu-scroll">
             ${dynamicModelItemsHtml}
           </div>
+          ${
+            isNativeLoaded
+              ? `
+                <button class="model-menu-eject-btn" id="btn-eject-from-menu" ${this.isSwitchingModel ? 'disabled' : ''}>
+                  ${ejectIconSvg} Выгрузить текущую модель (Eject)
+                </button>
+              `
+              : ''
+          }
           <button class="model-menu-lib-btn" id="btn-open-library-from-menu">
             Библиотека моделей (HF / GitHub)...
           </button>
@@ -965,10 +1156,14 @@ export class AppUI {
       `
       : '';
 
+    const brandMetaText = isUnloaded
+      ? `${profTag} · GPU/RAM свободны — выберите модель`
+      : `${profTag} · ${layerStr} · ${totalStr} (${activeStr}${effCompStr}) · V=${this.info.model_config.vocab_size}`;
+
     this.topBarEl.innerHTML = `
       <div class="brand">
         <span class="brand-title">DK NEURO</span>
-        <span class="brand-meta">${profTag} · ${layerStr} · ${totalStr} (${activeStr}${effCompStr}) · V=${this.info.model_config.vocab_size}</span>
+        <span class="brand-meta">${brandMetaText}</span>
       </div>
       <nav class="mode-tabs">
         <button class="mode-tab ${this.mode === 'inference' ? 'active' : ''}" data-mode="inference">
@@ -982,10 +1177,15 @@ export class AppUI {
         </button>
       </nav>
       <div class="topbar-actions">
-        <div class="vis-menu-wrap">
-          <button class="top-action-btn ${modelBtnOn ? 'ultra-on' : ''}" id="btn-load-ultra" title="Быстрое переключение установленных моделей">
+        <div class="vis-menu-wrap model-switcher-group">
+          <button class="top-action-btn ${modelBtnOn ? 'ultra-on' : ''} ${isUnloaded ? 'model-unloaded' : ''}" id="btn-load-ultra" title="Быстрое переключение установленных моделей">
             ${modelBtnLabel}
           </button>
+          ${
+            isNativeLoaded
+              ? `<button class="top-action-btn eject-btn" id="btn-eject-model" title="Выгрузить модель из памяти GPU/RAM (Eject)" ${this.isSwitchingModel ? 'disabled' : ''}>${ejectIconSvg} Eject</button>`
+              : ''
+          }
           ${modelMenuHtml}
         </div>
         <button class="top-action-btn ${activeDls.length > 0 ? 'active' : ''}" id="btn-open-model-browser" title="Браузер и загрузчик моделей (Hugging Face + GitHub)">
@@ -1037,7 +1237,8 @@ export class AppUI {
       if (
         this.info.active_profile === 'qwen_moe' ||
         this.info.active_profile === 'inkling2' ||
-        this.info.active_profile === 'universal_hf'
+        this.info.active_profile === 'universal_hf' ||
+        this.info.active_profile === 'unloaded'
       ) {
         this.showModelMenu = !this.showModelMenu;
         this.showVisMenu = false;
@@ -1081,6 +1282,16 @@ export class AppUI {
         }
       };
       picker.click();
+    });
+
+    document.getElementById('btn-eject-model')?.addEventListener('click', (e) => {
+      e.stopPropagation();
+      this.unloadActiveModel();
+    });
+
+    document.getElementById('btn-eject-from-menu')?.addEventListener('click', (e) => {
+      e.stopPropagation();
+      this.unloadActiveModel();
     });
 
     document.getElementById('btn-open-model-browser')?.addEventListener('click', (e) => {
@@ -1510,15 +1721,19 @@ export class AppUI {
     }
 
     const chatBadge =
-      this.info.active_profile === 'inkling2'
-        ? 'INKLING2 · 3×12'
-        : this.info.active_profile === 'qwen_moe'
-          ? (((this.info.model_config as unknown as Record<string, number>).n_raw_experts ?? 60) >= 100
-              ? 'QWEN3 · 128E'
-              : 'QWEN1.5 · 60E')
-          : this.info.active_profile === 'ultra'
-            ? 'ULTRA 28M'
-            : 'BASE';
+      this.info.active_profile === 'unloaded'
+        ? 'ВЫГРУЖЕНА'
+        : this.info.active_profile === 'inkling2'
+          ? 'INKLING2 · 3×12'
+          : this.info.active_profile === 'universal_hf'
+            ? this.info.model_config.model_name.replace(/^DK NEURO ·\s*/i, '').slice(0, 18).toUpperCase()
+            : this.info.active_profile === 'qwen_moe'
+              ? (((this.info.model_config as unknown as Record<string, number>).n_raw_experts ?? 60) >= 100
+                  ? 'QWEN3 · 128E'
+                  : 'QWEN1.5 · 60E')
+              : this.info.active_profile === 'ultra'
+                ? 'ULTRA 28M'
+                : 'BASE';
 
     const activeStepMem = this.trace?.steps[this.currentStepIdx]?.memory;
     const savedTurnsCount = this.chatHistory.filter((t) => !t.isStreaming && t.fullAnswer).length;
@@ -1556,14 +1771,13 @@ export class AppUI {
           ${this.buildChatTurnsHtml()}
         </div>
         <div class="ag-chat-composer">
-          <input
-            type="text"
-            class="ag-chat-input"
+          <textarea
+            class="ag-chat-input ag-chat-textarea"
             id="ag-chat-inp"
-            value="${this.escapeAttr(this.promptText)}"
-            placeholder="Запрос (синхронно с 3D)..."
-          />
-          <button class="btn-primary" id="ag-chat-send" style="padding:6px 10px;${this.isGenerating ? 'border-color:#fbbf24;color:#fef08a;' : ''}">${this.isGenerating ? '■' : '↵'}</button>
+            rows="1"
+            placeholder="Запрос (Enter — отправить, Shift+Enter — перенос)..."
+          >${this.escapeHtml(this.promptText)}</textarea>
+          <button class="btn-primary ag-chat-send-btn" id="ag-chat-send" style="${this.isGenerating ? 'border-color:#fbbf24;color:#fef08a;' : ''}">${this.isGenerating ? '■' : '↵'}</button>
         </div>
       </div>
       ${controlsHtml}
@@ -1572,12 +1786,15 @@ export class AppUI {
     const msgBox = document.getElementById('ag-chat-messages');
     if (msgBox) msgBox.scrollTop = msgBox.scrollHeight;
 
-    const sideInp = document.getElementById('ag-chat-inp') as HTMLInputElement | null;
+    const sideInp = document.getElementById('ag-chat-inp') as HTMLTextAreaElement | null;
+    this.autoResizeChatInput(sideInp);
     sideInp?.addEventListener('input', () => {
+      this.autoResizeChatInput(sideInp);
       this.handleLivePromptTyping(sideInp.value, 'sidebar');
     });
     sideInp?.addEventListener('keydown', (e) => {
-      if (e.key === 'Enter') {
+      if (e.key === 'Enter' && !e.shiftKey) {
+        e.preventDefault();
         const val = sideInp.value.trim();
         if (val) this.runPrompt(val);
       }
@@ -2789,7 +3006,7 @@ export class AppUI {
       `
       : '';
 
-    this.rightPanelEl.innerHTML = `
+    this.inspectorBodyEl.innerHTML = `
       <div class="hud-block">
         <div class="insp-title" style="color:${stageThermal};">${this.escapeHtml(this.inspected.label || kItem.title)}</div>
         <div class="insp-term">${this.escapeHtml(kItem.term)}</div>
@@ -2807,6 +3024,9 @@ export class AppUI {
         ${liveHtml}
       </div>
     `;
+    if (this.inspectorExpandBtnEl && this.inspectorCollapsed) {
+      this.inspectorExpandBtnEl.title = `Показать подсказки (${this.inspected.label || kItem.title})`;
+    }
   }
 
   private renderBottomDock(): void {

@@ -149,6 +149,29 @@ class DKNeuroEngine:
         return None
 
     def _capture_info_snapshot(self) -> None:
+        if self.active_profile == "unloaded":
+            dev = "mps" if torch.backends.mps.is_available() else str(self.device)
+            self._last_info_snapshot = {
+                "model_config": {
+                    **self.config.to_dict(),
+                    "model_name": "Нет загруженной модели",
+                    "model_id": "",
+                    "unloaded": True,
+                    "is_looped": False,
+                    "is_moe": False,
+                    "vocab_size": 0,
+                },
+                "params": {
+                    "total": 0,
+                    "active_per_token": 0,
+                    "experts_total": 0,
+                    "experts_active_per_layer": 0,
+                },
+                "device": dev,
+                "active_profile": "unloaded",
+                "active_model_id": "",
+            }
+            return
         native = self.get_active_native_backend()
         if native is not None:
             self._last_info_snapshot = {
@@ -166,6 +189,33 @@ class DKNeuroEngine:
                 "active_profile": self.active_profile,
                 "active_model_id": self.active_model_id,
             }
+
+    def unload_native_model(self) -> Dict[str, Any]:
+        """Explicitly unloads active native LLM weights from GPU / Unified RAM."""
+        with self._model_lock:
+            prev_id = self.active_model_id
+            prev_profile = self.active_profile
+            prev_switching = self._switching_model
+            prev_target = self._switching_target
+            self._switching_model = True
+            self._switching_target = None
+            try:
+                self._release_gpu_backends(keep=None)
+                self.active_profile = "unloaded"
+                self.active_model_id = ""
+                if self.model is None and self.tokenizer_path.exists() and self.base_ckpt_path.exists():
+                    self.load_base_checkpoint(set_active=False)
+                self._capture_info_snapshot()
+                return {
+                    "status": "unloaded",
+                    "previous_model_id": prev_id,
+                    "previous_profile": prev_profile,
+                    "active_profile": "unloaded",
+                    "active_model_id": "",
+                }
+            finally:
+                self._switching_model = prev_switching
+                self._switching_target = prev_target
 
     def _release_gpu_backends(self, keep: Optional[str] = None) -> None:
         import gc

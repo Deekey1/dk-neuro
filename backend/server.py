@@ -5,7 +5,7 @@ import threading
 from pathlib import Path
 from typing import Optional, Dict, Any, AsyncIterator
 
-from fastapi import FastAPI, Request, WebSocket, WebSocketDisconnect
+from fastapi import FastAPI, HTTPException, Request, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import StreamingResponse
 from fastapi.staticfiles import StaticFiles
@@ -98,16 +98,16 @@ class CancelDownloadRequest(BaseModel):
 
 def _ensure_latest_moe_loaded() -> Dict[str, Any]:
     q_stat = engine.get_qwen_download_status()
-    # Never trigger background model loading while switching models or when any native backend profile is active.
+    # Never trigger background model loading while switching models, when unloaded, or when any native backend profile is active.
     if engine._switching_model:
         return q_stat
-    if engine.active_profile in ("qwen_moe", "inkling2", "universal_hf"):
+    if engine.active_profile in ("qwen_moe", "inkling2", "universal_hf", "unloaded"):
         return q_stat
     # Only auto-upgrade from base/ultra if no other thread is currently loading a model.
     if not engine._model_lock.acquire(blocking=False):
         return q_stat
     try:
-        if engine._switching_model or engine.active_profile in ("qwen_moe", "inkling2", "universal_hf"):
+        if engine._switching_model or engine.active_profile in ("qwen_moe", "inkling2", "universal_hf", "unloaded"):
             return q_stat
         if q_stat["ready"]:
             engine.load_qwen_moe()
@@ -122,6 +122,34 @@ def _ensure_latest_moe_loaded() -> Dict[str, Any]:
 def get_info() -> Dict[str, Any]:
     q_stat = _ensure_latest_moe_loaded()
     ink_stat = engine.get_inkling_download_status()
+
+    if engine.active_profile == "unloaded":
+        snap = engine._last_info_snapshot
+        if snap is None:
+            engine._capture_info_snapshot()
+            snap = engine._last_info_snapshot
+        assert snap is not None
+        return {
+            "model_config": snap["model_config"],
+            "params": snap["params"],
+            "device": snap["device"],
+            "active_profile": "unloaded",
+            "active_model_id": "",
+            "switching": engine._switching_model,
+            "switching_target": engine._switching_target,
+            "has_ultra_checkpoint": engine.ultra_ckpt_path.exists(),
+            "qwen_status": q_stat,
+            "inkling_status": ink_stat,
+            "train_step": engine.train_step_count,
+            "loss_history": engine.loss_history[-200:],
+            "has_base_checkpoint": engine.base_ckpt_path.exists(),
+            "dataset_size": len(engine.encoded_samples),
+            "suggested_prompts": SUGGESTED_PROMPTS,
+            "knowledge": {
+                "components": COMPONENT_KNOWLEDGE,
+                "faults": FAULT_KNOWLEDGE,
+            },
+        }
 
     native = engine.get_active_native_backend()
     if native is not None:
@@ -200,6 +228,12 @@ async def switch_model(req: SwitchModelRequest) -> Dict[str, Any]:
     async with gpu_lock:
         res = await asyncio.to_thread(engine.switch_native_model, req.target)
         return res
+
+
+@app.post("/api/model/unload")
+async def unload_model() -> Dict[str, Any]:
+    async with gpu_lock:
+        return await asyncio.to_thread(engine.unload_native_model)
 
 
 @app.get("/api/models/library")
@@ -301,6 +335,11 @@ def tokenize_prompt(req: TokenizeRequest) -> Dict[str, Any]:
 async def generate_trace(req: GenerateRequest) -> Dict[str, Any]:
     async with gpu_lock:
         _ensure_latest_moe_loaded()
+        if engine.active_profile == "unloaded":
+            raise HTTPException(
+                status_code=400,
+                detail="Модель выгружена из памяти. Выберите и загрузите модель в верхнем меню или в Библиотеке моделей.",
+            )
 
         fault_cfg = FaultConfig(
             mode=req.fault.mode,
@@ -355,6 +394,18 @@ async def generate_trace_stream(req: GenerateRequest, request: Request) -> Strea
         cancel_evt = threading.Event()
         async with gpu_lock:
             _ensure_latest_moe_loaded()
+            if engine.active_profile == "unloaded":
+                yield (
+                    json.dumps(
+                        {
+                            "type": "error",
+                            "message": "Модель выгружена из памяти. Выберите модель в верхнем меню или Библиотеке моделей.",
+                        },
+                        ensure_ascii=False,
+                    )
+                    + "\n"
+                ).encode("utf-8")
+                return
             native = engine.get_active_native_backend()
             if native is not None:
                 loop = asyncio.get_running_loop()
@@ -477,8 +528,11 @@ def reset_model() -> Dict[str, Any]:
 def restore_model() -> Dict[str, Any]:
     prev_native = (
         engine.active_profile
-        if engine.active_profile in ("qwen_moe", "inkling2", "universal_hf")
-        and engine.get_active_native_backend() is not None
+        if engine.active_profile == "unloaded"
+        or (
+            engine.active_profile in ("qwen_moe", "inkling2", "universal_hf")
+            and engine.get_active_native_backend() is not None
+        )
         else None
     )
     if engine.ultra_ckpt_path.exists() and engine.active_profile == "ultra":
