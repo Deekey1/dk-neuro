@@ -22,6 +22,7 @@ import type {
   TrainStepRecord,
 } from '../types';
 import { PersistentParticlePool, type BezierStreamSpec } from './ParticlePool';
+import { PersistentFlowLines, type FlowLineSpec } from './PersistentFlowLines';
 import { PersistentTokenRunway, type TokenVisualTarget } from './TokenRunway';
 
 export type ScenePhase = 'idle' | 'tokenizing' | 'prefill' | 'active';
@@ -345,9 +346,24 @@ export class NeuroScene {
   private attributionGroup = new THREE.Group();
   private loopCoreGroup = new THREE.Group();
 
-  // Persistent GPU particle pool & smooth token runway
+  // Persistent GPU particle pool, morphing flow lines & smooth token runway
   private particlePool!: PersistentParticlePool;
   private tokenRunway!: PersistentTokenRunway;
+  private attnFlowGroup = new THREE.Group();
+  private moeFlowGroup = new THREE.Group();
+  private dynamicFlowGroup = new THREE.Group();
+  private memoryFlowGroup = new THREE.Group();
+  private ragFlowGroup = new THREE.Group();
+  private summitFlowGroup = new THREE.Group();
+  private loopFlowGroup = new THREE.Group();
+  private attnFlowLines!: PersistentFlowLines;
+  private moeFlowLines!: PersistentFlowLines;
+  private dynamicFlowLines!: PersistentFlowLines;
+  private memoryFlowLines!: PersistentFlowLines;
+  private ragFlowLines!: PersistentFlowLines;
+  private summitFlowLines!: PersistentFlowLines;
+  private loopFlowLines!: PersistentFlowLines;
+  private activeParticleMode: 'grow' | 'morph' = 'grow';
 
   // Dynamic lifecycle, smooth layer growth & collapse state
   private phase: ScenePhase = 'idle';
@@ -551,9 +567,24 @@ export class NeuroScene {
     this.scene.add(this.ragLinesGroup);
     this.scene.add(this.attributionGroup);
     this.scene.add(this.loopCoreGroup);
+    this.scene.add(this.attnFlowGroup);
+    this.scene.add(this.moeFlowGroup);
+    this.scene.add(this.dynamicFlowGroup);
+    this.scene.add(this.memoryFlowGroup);
+    this.scene.add(this.ragFlowGroup);
+    this.scene.add(this.summitFlowGroup);
+    this.scene.add(this.loopFlowGroup);
 
     this.particlePool = new PersistentParticlePool(2400);
     this.streamParticlesGroup.add(this.particlePool.points);
+
+    this.attnFlowLines = new PersistentFlowLines(this.attnFlowGroup);
+    this.moeFlowLines = new PersistentFlowLines(this.moeFlowGroup);
+    this.dynamicFlowLines = new PersistentFlowLines(this.dynamicFlowGroup);
+    this.memoryFlowLines = new PersistentFlowLines(this.memoryFlowGroup);
+    this.ragFlowLines = new PersistentFlowLines(this.ragFlowGroup);
+    this.summitFlowLines = new PersistentFlowLines(this.summitFlowGroup);
+    this.loopFlowLines = new PersistentFlowLines(this.loopFlowGroup);
 
     this.tokenRunway = new PersistentTokenRunway(this.tokenGroup, this.tokenFeederLinesGroup, {
       onRegisterClickable: (obj, el, pos) => this.registerClickable(obj, el, pos),
@@ -625,6 +656,13 @@ export class NeuroScene {
     }
     this.activeStreamsCache = [];
     this.particlePool.retireAll();
+    this.attnFlowLines.retireAll();
+    this.moeFlowLines.retireAll();
+    this.dynamicFlowLines.retireAll();
+    this.memoryFlowLines.retireAll();
+    this.ragFlowLines.retireAll();
+    this.summitFlowLines.retireAll();
+    this.loopFlowLines.retireAll();
     if (clearTokens) {
       this.tokenRunway.retireAll();
     }
@@ -657,10 +695,21 @@ export class NeuroScene {
     }
   }
 
+  private retireAllFlowLines(): void {
+    this.attnFlowLines.retireAll();
+    this.moeFlowLines.retireAll();
+    this.dynamicFlowLines.retireAll();
+    this.memoryFlowLines.retireAll();
+    this.ragFlowLines.retireAll();
+    this.summitFlowLines.retireAll();
+    this.loopFlowLines.retireAll();
+  }
+
   public ensureExpandedForTraining(): void {
     this.phase = 'active';
     this.towerBuilt = true;
     this.prefillWaveActive = false;
+    this.retireAllFlowLines();
     if (this.isCollapsed) {
       this.isCollapsed = false;
       this.onCollapseChangeCb?.(false);
@@ -685,7 +734,8 @@ export class NeuroScene {
     }
 
     if (this.towerBuilt) {
-      // Existing structure stays intact — run a smooth luminous prefill wave from bottom to top!
+      // Existing structure stays intact — softly fade prior turn beams while luminous prefill wave rises!
+      this.retireAllFlowLines();
       this.prefillWaveActive = true;
       for (let i = 0; i < this.layerTargetReveal.length; i++) {
         this.layerTargetReveal[i] = 1;
@@ -824,7 +874,7 @@ export class NeuroScene {
     const combined = this.isCollapsed
       ? [...this.activeStreamsCache, ...this.buildBridgeStreams()]
       : [...this.activeStreamsCache];
-    this.particlePool.setStreams(combined);
+    this.particlePool.setStreams(combined, this.activeParticleMode);
   }
 
   public bindPromptHandlers(
@@ -872,14 +922,18 @@ export class NeuroScene {
     this.tokenFeederLinesGroup.visible = v.tokens;
     this.memoryGroup.visible = v.memory;
     this.memoryLinesGroup.visible = v.memory;
+    this.memoryFlowGroup.visible = v.memory;
     this.scaffoldShelvesGroup.visible = v.shelves;
     this.scaffoldAttnGroup.visible = v.attention;
     this.attnLinesGroup.visible = v.attention;
+    this.attnFlowGroup.visible = v.attention;
     this.scaffoldResidualGroup.visible = v.residual;
     this.scaffoldMoeGroup.visible = v.moe;
     this.moeLinesGroup.visible = v.moe;
+    this.moeFlowGroup.visible = v.moe;
     this.scaffoldSummitGroup.visible = v.summit;
     this.summitGroup.visible = v.summit;
+    this.summitFlowGroup.visible = v.summit;
     this.streamParticlesGroup.visible = v.particles;
     if (this.dustPoints) this.dustPoints.visible = v.particles;
 
@@ -898,8 +952,10 @@ export class NeuroScene {
     this.samplingPlaneGroup.visible = v.samplingPlane && v.summit;
     this.ragGroup.visible = v.rag;
     this.ragLinesGroup.visible = v.rag;
+    this.ragFlowGroup.visible = v.rag;
     this.attributionGroup.visible = v.attribution;
     this.loopCoreGroup.visible = v.loopCore;
+    this.loopFlowGroup.visible = v.loopCore;
 
     if (this.prompt3DObj && this.promptPlateMesh) {
       this.prompt3DObj.visible = v.promptAnswer;
@@ -1337,7 +1393,7 @@ export class NeuroScene {
     for (let i = 0; i < n; i++) prog[i] = n > 1 ? i / (n - 1) : 0;
     geo.setAttribute('aProgress', new THREE.BufferAttribute(prog, 1));
 
-    const startProg = opts?.startProgress ?? 0.32;
+    const startProg = opts?.startProgress ?? 1.0;
     const mat = new THREE.ShaderMaterial({
       vertexShader: FLOW_LINE_VERT,
       fragmentShader: FLOW_LINE_FRAG,
@@ -1363,8 +1419,12 @@ export class NeuroScene {
     return new THREE.Line(geo, mat);
   }
 
-  private buildBezierStreamParticles(streams: BezierStreamSpec[]): void {
+  private buildBezierStreamParticles(
+    streams: BezierStreamSpec[],
+    mode: 'grow' | 'morph' = 'morph',
+  ): void {
     this.activeStreamsCache = streams;
+    this.activeParticleMode = mode;
     this.syncPoolWithBridgeStreams();
   }
 
@@ -2009,7 +2069,7 @@ export class NeuroScene {
       }
     }
 
-    this.buildBezierStreamParticles(streams);
+    this.buildBezierStreamParticles(streams, this.towerBuilt ? 'morph' : 'grow');
   }
 
   public renderLiveTokenPreview(tokTrace: TokenizationTrace, shootThroughTower = false): void {
@@ -2040,7 +2100,7 @@ export class NeuroScene {
 
     const { streams } = this.syncTokenNodesFromTrace(tokTrace);
     // While typing before submitting on a fresh session, show ONLY clean Prompt -> Tokens particles!
-    this.buildBezierStreamParticles(streams);
+    this.buildBezierStreamParticles(streams, 'grow');
   }
 
   public renderStaticMemoryStack(
@@ -2181,7 +2241,9 @@ export class NeuroScene {
     disabledHistoryTurns?: Array<{ prompt: string; fullAnswer: string }>,
   ): void {
     this.clearGroupDeep(this.memoryGroup);
+    const memLineSpecs: FlowLineSpec[] = [];
     if (!mem || mem.turns_count === 0) {
+      this.memoryFlowLines.syncLines([], this.clock.getElapsedTime());
       if (disabledHistoryTurns && disabledHistoryTurns.length > 0) {
         this.renderStaticMemoryStack(disabledHistoryTurns, false);
       }
@@ -2334,17 +2396,22 @@ export class NeuroScene {
           (emitPort.y + targetHead.y) * 0.5 + 0.22,
           (emitPort.z + targetHead.z) * 0.5 + 0.35,
         );
-        const pts = new THREE.QuadraticBezierCurve3(emitPort, ctrl, targetHead).getPoints(20);
-        this.memoryLinesGroup.add(
-          this.createFlowLine(pts, emerald, cyan, {
-            speed: 1.05 + wLayer * 1.1,
-            density: 2.2,
-            baseAlpha: Math.min(0.45, 0.1 + wLayer * 0.7),
-            pulseAlpha: Math.min(0.95, 0.35 + wLayer * 1.5),
-          }),
-        );
+        memLineSpecs.push({
+          key: `mem:${turn.turn_index}:${lIdx}`,
+          p0: emitPort,
+          p1: ctrl,
+          p2: targetHead,
+          colorA: emerald,
+          colorB: cyan,
+          speed: 1.05 + wLayer * 1.1,
+          density: 2.2,
+          baseAlpha: Math.min(0.45, 0.1 + wLayer * 0.7),
+          pulseAlpha: Math.min(0.95, 0.35 + wLayer * 1.5),
+        });
         if (this.vis.memory) {
           streams.push({
+            key: `mem:${turn.turn_index}:${lIdx}`,
+            group: 'mem',
             p0: emitPort,
             p1: ctrl,
             p2: targetHead,
@@ -2358,6 +2425,7 @@ export class NeuroScene {
         }
       });
     });
+    this.memoryFlowLines.syncLines(memLineSpecs, this.clock.getElapsedTime());
   }
 
   private makeCausalMatrixTexture(
@@ -2566,7 +2634,9 @@ export class NeuroScene {
   ): void {
     this.clearGroupDeep(this.ragGroup);
     this.clearGroupDeep(this.ragLinesGroup);
+    const ragLineSpecs: FlowLineSpec[] = [];
     if (!rag || !rag.active) {
+      this.ragFlowLines.syncLines([], this.clock.getElapsedTime());
       if (staticRagText && staticRagText.trim()) {
         this.renderStaticRagPillar(staticRagText);
       }
@@ -2650,17 +2720,22 @@ export class NeuroScene {
       const emitP = new THREE.Vector3(ragX - 1.05, 2.75 + lIdx * 0.72, ragZ);
       const dstP = new THREE.Vector3(-2.15, this.layerY[lIdx], 0.15);
       const ctrl = new THREE.Vector3(3.2, (emitP.y + dstP.y) * 0.5 + 0.75, 2.85);
-      const pts = new THREE.QuadraticBezierCurve3(emitP, ctrl, dstP).getPoints(24);
-      this.ragLinesGroup.add(
-        this.createFlowLine(pts, violet, gold, {
-          speed: 0.95 + wL * 1.1,
-          density: 2.2,
-          baseAlpha: Math.min(0.42, 0.08 + wL * 0.65),
-          pulseAlpha: Math.min(0.92, 0.3 + wL * 1.4),
-        }),
-      );
+      ragLineSpecs.push({
+        key: `rag:${lIdx}`,
+        p0: emitP,
+        p1: ctrl,
+        p2: dstP,
+        colorA: violet,
+        colorB: gold,
+        speed: 0.95 + wL * 1.1,
+        density: 2.2,
+        baseAlpha: Math.min(0.42, 0.08 + wL * 0.65),
+        pulseAlpha: Math.min(0.92, 0.3 + wL * 1.4),
+      });
       if (this.vis.rag) {
         streams.push({
+          key: `rag:${lIdx}`,
+          group: 'rag',
           p0: emitP,
           p1: ctrl,
           p2: dstP,
@@ -2673,6 +2748,7 @@ export class NeuroScene {
         });
       }
     });
+    this.ragFlowLines.syncLines(ragLineSpecs, this.clock.getElapsedTime());
   }
 
   private renderRoPEDials(visTokens: TokenMeta[], spacing: number, startX: number): void {
@@ -2833,6 +2909,7 @@ export class NeuroScene {
     step: TokenStepTrace,
     focusLayer: number,
     streams: BezierStreamSpec[],
+    dynLineSpecs?: FlowLineSpec[],
   ): void {
     this.clearGroupDeep(this.attnMatrixGroup);
     const sink = step.attn_sink;
@@ -2889,21 +2966,24 @@ export class NeuroScene {
       if (this.attnHeadMeshes[focusLayer]?.[0]) {
         const h0 = this.attnHeadMeshes[focusLayer][0].position.clone();
         const ctrl = new THREE.Vector3(-7.4, (sinkPos.y + h0.y) * 0.5, 1.85);
-        this.attnMatrixGroup.add(
-          this.createFlowLine(
-            new THREE.QuadraticBezierCurve3(sinkPos, ctrl, h0).getPoints(20),
-            amber,
-            new THREE.Color(0xa855f7),
-            {
-              speed: 0.9,
-              density: 2.0,
-              baseAlpha: 0.14 + sink.mean_sink_share * 0.25,
-              pulseAlpha: 0.55,
-            },
-          ),
-        );
+        if (dynLineSpecs && this.vis.attnMatrix) {
+          dynLineSpecs.push({
+            key: 'sink:beam',
+            p0: sinkPos,
+            p1: ctrl,
+            p2: h0,
+            colorA: amber,
+            colorB: new THREE.Color(0xa855f7),
+            speed: 0.9,
+            density: 2.0,
+            baseAlpha: 0.14 + sink.mean_sink_share * 0.25,
+            pulseAlpha: 0.55,
+          });
+        }
         if (this.vis.attnMatrix) {
           streams.push({
+            key: 'sink:beam',
+            group: 'sink',
             p0: sinkPos,
             p1: ctrl,
             p2: h0,
@@ -3199,6 +3279,7 @@ export class NeuroScene {
     const candSpacing = 1.32;
     const railY = this.summitY + 0.35;
     const candStartX = -((cands.length - 1) * candSpacing) / 2;
+    const summitLineSpecs: FlowLineSpec[] = [];
 
     if (cands.length > 1) {
       const railLeft = new THREE.Vector3(candStartX, railY, 0);
@@ -3264,23 +3345,29 @@ export class NeuroScene {
       const fanPts = new THREE.QuadraticBezierCurve3(this.lmHeadPos, fanCtrl, anchorPos).getPoints(22);
 
       if (isSignificant) {
-        this.summitGroup.add(
-          this.createFlowLine(fanPts, hotPeak, spireCol, {
-            speed: 1.05,
-            density: 2.0,
-            baseAlpha: isChosen ? 0.52 : 0.22,
-            pulseAlpha: isChosen ? 0.92 : 0.52,
-          }),
-        );
+        summitLineSpecs.push({
+          key: `summit:fan:${idx}`,
+          p0: this.lmHeadPos.clone(),
+          p1: fanCtrl,
+          p2: anchorPos,
+          colorA: hotPeak,
+          colorB: spireCol,
+          speed: 1.05,
+          density: 2.0,
+          baseAlpha: isChosen ? 0.52 : 0.22,
+          pulseAlpha: isChosen ? 0.92 : 0.52,
+        });
 
         if (streams && this.vis.summit) {
           streams.push({
+            key: `summit:fan:${idx}`,
+            group: 'summit_fan',
             p0: this.lmHeadPos.clone(),
             p1: fanCtrl,
             p2: anchorPos,
             colorA: hotPeak,
             colorB: spireCol,
-            count: isChosen ? 38 : Math.max(8, Math.round(cand.prob * 36)),
+            count: isChosen ? 36 : Math.max(8, Math.round(cand.prob * 34)),
             speed: 0.72,
             size: isChosen ? 1.55 : 1.15,
             spread: 0.022,
@@ -3361,14 +3448,18 @@ export class NeuroScene {
         ghostWire.position.set(bx, railY + spireH / 2, 0);
         this.summitGroup.add(ghostWire);
       } else if (isSignificant) {
-        this.summitGroup.add(
-          this.createFlowLine([anchorPos, spireTop], spireCol, spireCol, {
-            speed: 1.2,
-            density: 1.6,
-            baseAlpha: isChosen ? 0.88 : 0.44,
-            pulseAlpha: isChosen ? 0.95 : 0.56,
-          }),
-        );
+        summitLineSpecs.push({
+          key: `summit:spire:${idx}`,
+          p0: anchorPos,
+          p1: new THREE.Vector3(bx, railY + spireH * 0.5, 0),
+          p2: spireTop,
+          colorA: spireCol,
+          colorB: spireCol,
+          speed: 1.2,
+          density: 1.6,
+          baseAlpha: isChosen ? 0.88 : 0.44,
+          pulseAlpha: isChosen ? 0.95 : 0.56,
+        });
 
         const gaugeWire = new THREE.LineSegments(
           new THREE.EdgesGeometry(new THREE.BoxGeometry(0.17, spireH, 0.17)),
@@ -3390,12 +3481,14 @@ export class NeuroScene {
 
         if (streams && this.vis.summit) {
           streams.push({
+            key: `summit:spire:${idx}`,
+            group: 'summit_spire',
             p0: anchorPos,
             p1: new THREE.Vector3(bx, railY + spireH * 0.5, 0),
             p2: spireTop,
             colorA: spireCol,
             colorB: spireCol,
-            count: isChosen ? 24 : 10,
+            count: isChosen ? 22 : 10,
             speed: 0.85,
             size: isChosen ? 1.5 : 1.15,
             spread: 0.015,
@@ -3405,16 +3498,22 @@ export class NeuroScene {
         if (isChosen) {
           const ansBase = new THREE.Vector3(0, this.summitY + 3.46, 0);
           const ansCtrl = new THREE.Vector3(bx * 0.5, (spireTop.y + ansBase.y) * 0.5, 0);
-          this.summitGroup.add(
-            this.createFlowLine(
-              new THREE.QuadraticBezierCurve3(spireTop, ansCtrl, ansBase).getPoints(20),
-              spireCol,
-              new THREE.Color(0xfef08a),
-              { speed: 1.15, density: 1.8, baseAlpha: 0.42, pulseAlpha: 0.92 },
-            ),
-          );
+          summitLineSpecs.push({
+            key: 'summit:chosen->ans',
+            p0: spireTop,
+            p1: ansCtrl,
+            p2: ansBase,
+            colorA: spireCol,
+            colorB: new THREE.Color(0xfef08a),
+            speed: 1.15,
+            density: 1.8,
+            baseAlpha: 0.42,
+            pulseAlpha: 0.92,
+          });
           if (streams && this.vis.summit) {
             streams.push({
+              key: 'summit:chosen->ans',
+              group: 'summit_ans',
               p0: spireTop,
               p1: ansCtrl,
               p2: ansBase,
@@ -3497,6 +3596,7 @@ export class NeuroScene {
       this.summitGroup.add(cLbl);
     });
 
+    this.summitFlowLines.syncLines(summitLineSpecs, this.clock.getElapsedTime());
     this.renderSamplingCutoffPlane(sampling, candStartX, candSpacing, cands.length, railY);
   }
 
@@ -3526,7 +3626,11 @@ export class NeuroScene {
   ): void {
     this.clearGroupDeep(this.loopCoreGroup);
     const active = loopCore ? loopCore.active : this.isLoopedArch;
-    if (!active || this.layerY.length < 4) return;
+    const loopLineSpecs: FlowLineSpec[] = [];
+    if (!active || this.layerY.length < 4) {
+      this.loopFlowLines.syncLines([], this.clock.getElapsedTime());
+      return;
+    }
 
     // Update shelf rim labels dynamically if layer_meta provided
     if (loopCore?.layer_meta) {
@@ -3565,17 +3669,22 @@ export class NeuroScene {
     const retTop = new THREE.Vector3(-7.65, y3 + 0.15, -1.95);
     const retCtrl = new THREE.Vector3(-9.35, (y1 + y3) * 0.5, -2.65);
     const retBot = new THREE.Vector3(-7.65, y1 - 0.15, -1.95);
-    const retPts = new THREE.QuadraticBezierCurve3(retTop, retCtrl, retBot).getPoints(28);
-    this.loopCoreGroup.add(
-      this.createFlowLine(retPts, magenta, cyan, {
-        speed: 0.95,
-        density: 2.6,
-        baseAlpha: 0.28,
-        pulseAlpha: 0.88,
-      }),
-    );
+    loopLineSpecs.push({
+      key: 'loop:ret',
+      p0: retTop,
+      p1: retCtrl,
+      p2: retBot,
+      colorA: magenta,
+      colorB: cyan,
+      speed: 0.95,
+      density: 2.6,
+      baseAlpha: 0.28,
+      pulseAlpha: 0.88,
+    });
     if (streams && this.vis.loopCore) {
       streams.push({
+        key: 'loop:ret',
+        group: 'loop',
         p0: retTop,
         p1: retCtrl,
         p2: retBot,
@@ -3617,33 +3726,32 @@ export class NeuroScene {
       const gatePos = new THREE.Vector3(-1.55, (fromY + toY) * 0.5, 2.38);
       const pEnd = new THREE.Vector3(-0.35, toY - 0.1, 0.35);
 
-      const arc1 = new THREE.QuadraticBezierCurve3(
-        pStart,
-        new THREE.Vector3(-1.35, fromY + 0.45, 1.75),
-        gatePos,
-      );
-      const arc2 = new THREE.QuadraticBezierCurve3(
-        gatePos,
-        new THREE.Vector3(-1.35, toY - 0.45, 1.75),
-        pEnd,
-      );
-
-      this.loopCoreGroup.add(
-        this.createFlowLine(arc1.getPoints(18), cyan, magenta, {
-          speed: 1.1,
-          density: 2.0,
-          baseAlpha: 0.3,
-          pulseAlpha: 0.88,
-        }),
-      );
-      this.loopCoreGroup.add(
-        this.createFlowLine(arc2.getPoints(18), magenta, cyan, {
-          speed: 1.1,
-          density: 2.0,
-          baseAlpha: 0.3,
-          pulseAlpha: 0.88,
-        }),
-      );
+      const arc1Ctrl = new THREE.Vector3(-1.35, fromY + 0.45, 1.75);
+      const arc2Ctrl = new THREE.Vector3(-1.35, toY - 0.45, 1.75);
+      loopLineSpecs.push({
+        key: `loop:arc1:${passIdx}`,
+        p0: pStart,
+        p1: arc1Ctrl,
+        p2: gatePos,
+        colorA: cyan,
+        colorB: magenta,
+        speed: 1.1,
+        density: 2.0,
+        baseAlpha: 0.3,
+        pulseAlpha: 0.88,
+      });
+      loopLineSpecs.push({
+        key: `loop:arc2:${passIdx}`,
+        p0: gatePos,
+        p1: arc2Ctrl,
+        p2: pEnd,
+        colorA: magenta,
+        colorB: cyan,
+        speed: 1.1,
+        density: 2.0,
+        baseAlpha: 0.3,
+        pulseAlpha: 0.88,
+      });
 
       // MessageGate Diamond Node!
       const mgMesh = new THREE.Mesh(
@@ -3675,8 +3783,10 @@ export class NeuroScene {
 
       if (streams && this.vis.loopCore) {
         streams.push({
+          key: `loop:arc1:${passIdx}`,
+          group: 'loop',
           p0: pStart,
-          p1: new THREE.Vector3(-1.35, fromY + 0.45, 1.75),
+          p1: arc1Ctrl,
           p2: gatePos,
           colorA: cyan,
           colorB: magenta,
@@ -3686,8 +3796,10 @@ export class NeuroScene {
           spread: 0.03,
         });
         streams.push({
+          key: `loop:arc2:${passIdx}`,
+          group: 'loop',
           p0: gatePos,
-          p1: new THREE.Vector3(-1.35, toY - 0.45, 1.75),
+          p1: arc2Ctrl,
           p2: pEnd,
           colorA: magenta,
           colorB: cyan,
@@ -3698,6 +3810,7 @@ export class NeuroScene {
         });
       }
     });
+    this.loopFlowLines.syncLines(loopLineSpecs, this.clock.getElapsedTime());
   }
 
   public renderInferenceStep(
@@ -3740,6 +3853,9 @@ export class NeuroScene {
     this.clearGroupDeep(this.summitGroup);
 
     const streams: BezierStreamSpec[] = [];
+    const dynLineSpecs: FlowLineSpec[] = [];
+    const moeLineSpecs: FlowLineSpec[] = [];
+    const attnLineSpecs: FlowLineSpec[] = [];
     const coldBlue = getThermalColor(0.02);
 
     const focusLayer =
@@ -3816,16 +3932,21 @@ export class NeuroScene {
     // Active Query Token (Q) sends its primary representation straight into Base of Residual Spine!
     const l0Base = new THREE.Vector3(0, this.layerY[0], 0);
     const qCtrl = new THREE.Vector3(this.lastActiveTokenPos.x * 0.45, 1.45, 1.0);
-    this.dynamicLinesGroup.add(
-      this.createFlowLine(
-        new THREE.QuadraticBezierCurve3(this.lastActiveTokenPos, qCtrl, l0Base).getPoints(24),
-        new THREE.Color(0xfef08a),
-        getThermalColor(1 / (this.nLayers + 1)),
-        { speed: 0.9, density: 2.2, baseAlpha: 0.32, pulseAlpha: 0.75, startProgress: 0.45 },
-      ),
-    );
+    dynLineSpecs.push({
+      key: 'q->L0',
+      p0: this.lastActiveTokenPos.clone(),
+      p1: qCtrl,
+      p2: l0Base,
+      colorA: new THREE.Color(0xfef08a),
+      colorB: getThermalColor(1 / (this.nLayers + 1)),
+      speed: 0.9,
+      density: 2.2,
+      baseAlpha: 0.32,
+      pulseAlpha: 0.75,
+    });
     streams.push({
       key: 'q->L0',
+      group: 'spine',
       p0: this.lastActiveTokenPos.clone(),
       p1: qCtrl,
       p2: l0Base,
@@ -3859,6 +3980,7 @@ export class NeuroScene {
         const yNext = l < this.nLayers - 1 ? this.layerY[l + 1] : this.lmHeadPos.y;
         streams.push({
           key: `spine:${l}`,
+          group: 'spine',
           p0: new THREE.Vector3(0, y, 0),
           p1: new THREE.Vector3(0, (y + yNext) * 0.5, 0),
           p2: new THREE.Vector3(0, yNext, 0),
@@ -3944,30 +4066,38 @@ export class NeuroScene {
           lblEl.style.color = `#${activeCol.getHexString()}`;
           lblEl.dataset.baseOpacity = '1';
 
-          this.moeLinesGroup.add(
-            this.createFlowLine(curvePts, lColor, nextColor, {
-              speed: 1.25,
-              density: 2.2,
-              baseAlpha: 0.32,
-              pulseAlpha: 0.85,
-              startProgress: 0.42,
-            }),
-          );
+          moeLineSpecs.push({
+            key: `moe:${l}:${e}`,
+            p0: pStart,
+            p1: pMid,
+            p2: pEnd,
+            colorA: lColor,
+            colorB: nextColor,
+            speed: 1.25,
+            density: 2.2,
+            baseAlpha: 0.32,
+            pulseAlpha: 0.85,
+          });
 
           const retMid = new THREE.Vector3(2.6, y + 0.36, ez * 0.5);
           const retEnd = new THREE.Vector3(0, y, 0);
-          this.moeLinesGroup.add(
-            this.createFlowLine(
-              new THREE.QuadraticBezierCurve3(pEnd, retMid, retEnd).getPoints(20),
-              nextColor,
-              nextColor,
-              { speed: 1.25, density: 2.0, baseAlpha: 0.18, pulseAlpha: 0.62, startProgress: 0.42 },
-            ),
-          );
+          moeLineSpecs.push({
+            key: `moe_ret:${l}:${e}`,
+            p0: pEnd,
+            p1: retMid,
+            p2: retEnd,
+            colorA: nextColor,
+            colorB: nextColor,
+            speed: 1.25,
+            density: 2.0,
+            baseAlpha: 0.18,
+            pulseAlpha: 0.62,
+          });
 
           if (this.vis.moe) {
             streams.push({
               key: `moe:${l}:${e}`,
+              group: `moe:${l}`,
               p0: pStart,
               p1: pMid,
               p2: pEnd,
@@ -3981,6 +4111,7 @@ export class NeuroScene {
             if (l === focusLayer) {
               streams.push({
                 key: `moe_ret:${l}:${e}`,
+                group: 'moe_ret',
                 p0: pEnd,
                 p1: retMid,
                 p2: retEnd,
@@ -4046,13 +4177,14 @@ export class NeuroScene {
       });
     }
 
-    // Route each Head h individually from the exact tokens it attends to!
+    // Route each Head h individually into weight-ranked persistent slots so beams smoothly bend across tokens!
     for (let h = 0; h < this.nHeads; h++) {
       const headCenter = this.attnHeadMeshes[focusLayer][h].position.clone();
       const weightsForHead = perHeadWeights[h] || [];
       // Slight harmonic color shift per head around focusThermal so H1..H4 are distinct
       const headCol = focusThermal.clone().offsetHSL((h - (this.nHeads - 1) / 2) * 0.032, 0.05, 0.02);
 
+      const headEntries: Array<{ tip: THREE.Vector3; wH: number }> = [];
       visTokens.forEach((tok) => {
         if (
           maskedSpan !== undefined &&
@@ -4065,25 +4197,34 @@ export class NeuroScene {
         if (!tip) return;
         const wH = weightsForHead[tok.pos] ?? 0;
         if (wH < 0.08) return;
+        headEntries.push({ tip, wH });
+      });
+      headEntries.sort((a, b) => b.wH - a.wH);
 
+      headEntries.forEach(({ tip, wH }, slotIdx) => {
         const ctrl = new THREE.Vector3(
           tip.x * 0.58 + headCenter.x * 0.42,
           (tip.y + headCenter.y) * 0.52 + 0.45,
           tip.z * 0.48 + headCenter.z * 0.52,
         );
-        const pts = new THREE.QuadraticBezierCurve3(tip, ctrl, headCenter).getPoints(24);
-        this.attnLinesGroup.add(
-          this.createFlowLine(pts, coldBlue, headCol, {
-            speed: 0.82 + wH * 0.85,
-            density: 2.3,
-            baseAlpha: 0.1 + wH * 0.42,
-            pulseAlpha: Math.min(0.92, 0.25 + wH * 1.1),
-          }),
-        );
+        const routeKey = `attn:${h}:${slotIdx}`;
+        attnLineSpecs.push({
+          key: routeKey,
+          p0: tip,
+          p1: ctrl,
+          p2: headCenter,
+          colorA: coldBlue,
+          colorB: headCol,
+          speed: 0.82 + wH * 0.85,
+          density: 2.3,
+          baseAlpha: 0.1 + wH * 0.42,
+          pulseAlpha: Math.min(0.92, 0.25 + wH * 1.1),
+        });
 
         if (this.vis.attention) {
           streams.push({
-            key: `attn:${focusLayer}:${h}:${tok.pos}`,
+            key: routeKey,
+            group: `attn:${h}`,
             p0: tip,
             p1: ctrl,
             p2: headCenter,
@@ -4105,7 +4246,8 @@ export class NeuroScene {
       );
       if (this.vis.attention) {
         streams.push({
-          key: `attn_wo:${focusLayer}:${h}`,
+          key: `attn_wo:${h}`,
+          group: 'attn_wo',
           p0: headCenter,
           p1: outMid,
           p2: woCenter,
@@ -4122,7 +4264,8 @@ export class NeuroScene {
     // Stream from W_O Collector -> Residual Core (0, y, 0)!
     if (this.vis.attention) {
       streams.push({
-        key: `wo_res:${focusLayer}`,
+        key: 'wo_res',
+        group: 'attn_wo',
         p0: woCenter,
         p1: new THREE.Vector3(woCenter.x * 0.5, woCenter.y, 0),
         p2: resCenter,
@@ -4138,17 +4281,23 @@ export class NeuroScene {
     // 4. Precision Dual-Scale Summit Manifold (Raw T=1.0 outer shell + Final after T/Top-K/Top-P/Min-P)
     this.renderSummitManifold(step.sampling, streams, false);
 
-    // 5. Render all Modern LLM 3D Mechanism Blocks + Memory Bank + GPU Particle Streams
+    // 5. Render all Modern LLM 3D Mechanism Blocks + Memory Bank + Continuous Morphing Beams & Particles
     this.renderRoPEDials(visTokens, spacing, startX);
     this.renderGqaAndQkNorm(step, focusLayer);
-    this.renderCausalMatrixAndSinks(step, focusLayer, streams);
+    this.renderCausalMatrixAndSinks(step, focusLayer, streams, dynLineSpecs);
     this.renderExpertAtlasWings(step, focusLayer);
     this.renderAttributionGauges(step, clampedStage);
     this.renderActiveMemoryBank(step.memory, streams, disabledHistoryTurns);
     this.renderActiveRagPillar(step.rag, streams, staticRagText);
     this.renderLoopedCoreConduit(step.loop_core, streams);
+
+    const nowT = this.clock.getElapsedTime();
+    this.dynamicFlowLines.syncLines(dynLineSpecs, nowT);
+    this.moeFlowLines.syncLines(moeLineSpecs, nowT);
+    this.attnFlowLines.syncLines(attnLineSpecs, nowT);
+
     this.applyVisibility();
-    this.buildBezierStreamParticles(streams);
+    this.buildBezierStreamParticles(streams, 'morph');
     this.updateSignalTrajectory(0.5);
   }
 
@@ -4661,6 +4810,28 @@ export class NeuroScene {
     this.applyDetailGroupCollapse(this.memoryLinesGroup, this.vis.memory, collapseEase, towerActiveFade);
     this.applyDetailGroupCollapse(this.ragGroup, this.vis.rag, collapseEase, collapseDetailFade);
     this.applyDetailGroupCollapse(this.ragLinesGroup, this.vis.rag, collapseEase, towerActiveFade);
+
+    // 8b. Update Continuous Morphing Flow Lines (smoothly bend without ever resetting across tokens!)
+    const updateFlowGroup = (
+      mgr: PersistentFlowLines,
+      grp: THREE.Group,
+      baseVisible: boolean,
+      fade: number,
+    ) => {
+      const show = baseVisible && fade > 0.008;
+      grp.visible = show;
+      const s = 1 - 0.58 * collapseEase;
+      grp.scale.setScalar(s);
+      grp.position.set(0, 1.65 * (1 - s) - collapseEase * 1.4, 0);
+      mgr.update(dt, t, show ? fade : 0);
+    };
+    updateFlowGroup(this.attnFlowLines, this.attnFlowGroup, this.vis.attention, towerActiveFade);
+    updateFlowGroup(this.moeFlowLines, this.moeFlowGroup, this.vis.moe, towerActiveFade);
+    updateFlowGroup(this.dynamicFlowLines, this.dynamicFlowGroup, true, towerActiveFade);
+    updateFlowGroup(this.memoryFlowLines, this.memoryFlowGroup, this.vis.memory, towerActiveFade);
+    updateFlowGroup(this.ragFlowLines, this.ragFlowGroup, this.vis.rag, towerActiveFade);
+    updateFlowGroup(this.summitFlowLines, this.summitFlowGroup, this.vis.summit, summitFade);
+    updateFlowGroup(this.loopFlowLines, this.loopFlowGroup, this.vis.loopCore, towerActiveFade);
 
     // 9. Ambient dust softly breathes in as scene awakens
     if (this.dustMaterial) {

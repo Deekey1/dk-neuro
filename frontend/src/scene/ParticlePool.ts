@@ -2,6 +2,7 @@ import * as THREE from 'three';
 
 export interface BezierStreamSpec {
   key?: string;
+  group?: string;
   p0: THREE.Vector3;
   p1: THREE.Vector3;
   p2: THREE.Vector3;
@@ -54,10 +55,12 @@ const POOL_PARTICLE_FRAG = /* glsl */ `
 
 interface ActiveRoute {
   key: string;
+  group: string;
   spec: BezierStreamSpec;
   targetCount: number;
   liveCount: number;
   spawnAccum: number;
+  morphSpawn: boolean;
 }
 
 function smoothstep(edge0: number, edge1: number, x: number): number {
@@ -187,10 +190,13 @@ export class PersistentParticlePool {
   }
 
   /**
-   * Smoothly reconciles active Bezier particle streams without snapping or teleporting.
+   * Smoothly reconciles active Bezier particle streams without snapping or resetting.
+   * - Exact key matches preserve particle progress `t` and smoothly morph their Bezier curves.
+   * - Unmatched particles from the same logical `group` (e.g. same attention head or MoE layer)
+   *   are smoothly rebound in-flight to new routes in that group so streams bend organically
+   *   instead of emptying and redrawing from scratch during token stepping!
    */
-  public setStreams(specs: BezierStreamSpec[]): void {
-    // Normalize and cap total count cleanly within pool capacity
+  public setStreams(specs: BezierStreamSpec[], mode: 'grow' | 'morph' = 'morph'): void {
     const rawTotal = specs.reduce((s, x) => s + Math.max(0, x.count), 0);
     const scaleFactor = rawTotal > this.capacity * 0.85 ? (this.capacity * 0.85) / rawTotal : 1.0;
 
@@ -199,8 +205,8 @@ export class PersistentParticlePool {
 
     for (let sIdx = 0; sIdx < specs.length; sIdx++) {
       const sp = specs[sIdx];
-      const count = Math.max(1, Math.round(sp.count * scaleFactor));
       if (sp.count <= 0) continue;
+      const count = Math.max(1, Math.round(sp.count * scaleFactor));
       const baseKey = sp.key || `${sp.isBridge ? 'B:' : 'R:'}${quantizeVec(sp.p0)}->${quantizeVec(sp.p2)}`;
       let key = baseKey;
       let dup = 1;
@@ -211,44 +217,86 @@ export class PersistentParticlePool {
       nextMap.set(key, rIdx);
       nextRoutes.push({
         key,
+        group: sp.group || (sp.isBridge ? 'bridge' : 'default'),
         spec: sp,
         targetCount: count,
         liveCount: 0,
         spawnAccum: 0,
+        morphSpawn: mode === 'morph',
       });
     }
 
-    // Rebind existing active particles whose route key still exists; smoothly retire removed routes
+    // Pass 1: Keep exact key matches in-place; collect displaced active particles by group for in-flight rebinding
     const oldRoutes = this.routes;
+    const orphansByGroup = new Map<string, number[]>();
+
     for (let i = 0; i < this.capacity; i++) {
       if (this.state[i] !== 1) continue;
       const oldIdx = this.routeId[i];
-      const oldKey = oldIdx >= 0 && oldIdx < oldRoutes.length ? oldRoutes[oldIdx].key : '';
+      const oldRoute = oldIdx >= 0 && oldIdx < oldRoutes.length ? oldRoutes[oldIdx] : null;
+      const oldKey = oldRoute ? oldRoute.key : '';
       const mappedIdx = oldKey ? nextMap.get(oldKey) : undefined;
 
-      if (mappedIdx === undefined) {
-        this.state[i] = 2;
-        this.routeId[i] = -1;
-        continue;
+      if (mappedIdx !== undefined) {
+        const nr = nextRoutes[mappedIdx];
+        if (nr.liveCount < nr.targetCount) {
+          nr.liveCount++;
+          this.routeId[i] = mappedIdx;
+          this.assignRouteTargetToSlot(i, nr.spec, false);
+          continue;
+        }
       }
 
-      const nr = nextRoutes[mappedIdx];
-      if (nr.liveCount >= nr.targetCount) {
-        this.state[i] = 2;
-        this.routeId[i] = -1;
-        continue;
+      // Hold as rebind candidate inside its logical group before retiring
+      const grp = oldRoute?.group || 'default';
+      let bucket = orphansByGroup.get(grp);
+      if (!bucket) {
+        bucket = [];
+        orphansByGroup.set(grp, bucket);
       }
-
-      nr.liveCount++;
-      this.routeId[i] = mappedIdx;
-      this.assignRouteTargetToSlot(i, nr.spec, false);
+      bucket.push(i);
     }
 
-    // For brand-new routes, kick off an initial trickle so flow starts right away from source (t=0)
+    // Pass 2: Smoothly rebind orphan particles to underfilled routes in the SAME logical group!
+    // Particles bend smoothly in mid-air toward the new target without resetting `t` or fading out.
     for (let r = 0; r < nextRoutes.length; r++) {
       const nr = nextRoutes[r];
-      if (nr.liveCount === 0 && nr.targetCount > 0) {
-        const initBatch = Math.min(nr.targetCount, Math.max(1, Math.ceil(nr.targetCount * 0.18)));
+      if (nr.liveCount >= nr.targetCount) continue;
+      const bucket = orphansByGroup.get(nr.group);
+      if (!bucket || bucket.length === 0) continue;
+      while (nr.liveCount < nr.targetCount && bucket.length > 0) {
+        const slot = bucket.pop()!;
+        nr.liveCount++;
+        this.routeId[slot] = r;
+        this.assignRouteTargetToSlot(slot, nr.spec, false);
+      }
+    }
+
+    // Any remaining orphans gently glide to completion and fade out
+    orphansByGroup.forEach((bucket) => {
+      for (const slot of bucket) {
+        this.state[slot] = 2;
+        this.routeId[slot] = -1;
+      }
+    });
+
+    // Pass 3: Seed genuinely brand-new routes
+    // - In 'grow' mode (initial tower build / typing): emit organically from source t=0
+    // - In 'morph' mode (stepping between tokens): distribute evenly along curve with gentle fade-in (zero restart feel!)
+    for (let r = 0; r < nextRoutes.length; r++) {
+      const nr = nextRoutes[r];
+      const deficit = nr.targetCount - nr.liveCount;
+      if (deficit <= 0) continue;
+      if (mode === 'morph') {
+        for (let k = 0; k < deficit; k++) {
+          const slot = this.allocSlot();
+          if (slot < 0) break;
+          const distributedT = (k + Math.random() * 0.7) / Math.max(1, deficit);
+          this.initSlot(slot, r, nr.spec, distributedT % 1.0);
+          nr.liveCount++;
+        }
+      } else if (nr.liveCount === 0) {
+        const initBatch = Math.min(nr.targetCount, Math.max(1, Math.ceil(nr.targetCount * 0.22)));
         for (let k = 0; k < initBatch; k++) {
           const slot = this.allocSlot();
           if (slot < 0) break;
