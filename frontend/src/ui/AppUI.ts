@@ -11,7 +11,7 @@ import {
   TrainSocket,
 } from '../api';
 import { getThermalHex, NeuroScene } from '../scene/NeuroScene';
-import { CodeStudioPanel } from './CodeStudioPanel';
+import { CodeStudioPanel, type PatchHunk } from './CodeStudioPanel';
 import { ModelBrowserModal } from './ModelBrowserModal';
 import type {
   FaultConfig,
@@ -246,6 +246,7 @@ export class AppUI {
   private attachCodeContext = true;
   private autoApplyNextCodeReply = false;
   private chatCodeBlocks: Array<{ code: string; lang: string }> = [];
+  private chatPatchBlocks: Array<PatchHunk[]> = [];
 
   // Synchronized Antigravity-style Chat History
   private chatHistory: Array<{
@@ -309,7 +310,7 @@ export class AppUI {
       onRequestFixWithLLM: (code, filename, runtime, errorLog) => {
         this.autoApplyNextCodeReply = true;
         const fixPrompt =
-          `Исправь ошибку в файле \`${filename}\` (${runtime}). Верни полный исправленный код в одном блоке \`\`\`${runtime === 'web' ? 'html' : runtime}\`\`\`.\n\nОшибка:\n${errorLog.slice(0, 1200)}\n\nТекущий код:\n\`\`\`${runtime === 'web' ? 'html' : runtime}\n${code.slice(0, 5000)}\n\`\`\``;
+          `Исправь ошибку в файле \`${filename}\` (${runtime}). Верни ТОЛЬКО точечную правку в блоке \`\`\`patch\`\`\` формата <<<<<<< SEARCH / ======= / >>>>>>> REPLACE (не переписывай неизменённые строки).\n\nОшибка:\n${errorLog.slice(0, 1200)}\n\nТекущий код:\n\`\`\`${runtime === 'web' ? 'html' : runtime}\n${code.slice(0, 5000)}\n\`\`\``;
         this.runPrompt(fixPrompt);
       },
       onActiveFileChanged: () => {
@@ -828,6 +829,7 @@ export class AppUI {
   }
 
   private clearChatMemory(): void {
+    this.stopGenTimer();
     if (this.genAbortCtrl) {
       this.genAbortCtrl.abort();
       this.genAbortCtrl = null;
@@ -837,6 +839,13 @@ export class AppUI {
     this.trace = null;
     this.lastSubmittedPrompt = '';
     this.promptText = '';
+    this.pendingImageDataUrl = null;
+    this.pendingVisionInfo = null;
+    this.activeVisionInfo = null;
+    this.isAnalyzingImage = false;
+    this.scene.clearVisionImage();
+    const imgInp = document.getElementById('ag-img-file-input') as HTMLInputElement | null;
+    if (imgInp) imgInp.value = '';
     this.scene.clearSelection(false);
     this.scene.setGeneratingState(false);
     this.scene.setPromptInputText('', true);
@@ -905,12 +914,26 @@ export class AppUI {
     }
   }
 
+  private extractPatchHunks(md: string): PatchHunk[] {
+    const hunks: PatchHunk[] = [];
+    const re = /<{5,9}\s*SEARCH[^\n]*\n([\s\S]*?)\n={5,9}\n([\s\S]*?)\n>{5,9}\s*REPLACE/g;
+    let m: RegExpExecArray | null;
+    while ((m = re.exec(md)) !== null) {
+      hunks.push({ search: m[1], replace: m[2] });
+    }
+    return hunks;
+  }
+
   private extractFirstCodeBlock(md: string): { code: string; lang: string } | null {
-    const m = /```([a-zA-Z0-9_+-]*)\n([\s\S]*?)```/m.exec(md);
-    if (!m) return null;
-    const code = m[2].trim();
-    if (!code) return null;
-    return { lang: (m[1] || '').trim().toLowerCase(), code };
+    const re = /```([a-zA-Z0-9_+-]*)\n([\s\S]*?)```/g;
+    let m: RegExpExecArray | null;
+    while ((m = re.exec(md)) !== null) {
+      const lang = (m[1] || '').trim().toLowerCase();
+      if (lang === 'patch' || lang === 'diff') continue;
+      const code = m[2].trim();
+      if (code) return { lang, code };
+    }
+    return null;
   }
 
   private async openCodeInSandbox(code: string, lang: string, autoRun = true): Promise<void> {
@@ -1031,21 +1054,37 @@ export class AppUI {
 
     let effSystemPrompt = this.systemPromptText.trim() || null;
     let effMaxTokens = this.maxNewTokens;
-    if (this.mode === 'code') {
+    const genOriginMode = this.mode;
+    if (genOriginMode === 'code') {
       const ctx = this.attachCodeContext ? this.codeStudio.getActiveContext() : null;
-      const codeSys = [
-        'Ты — опытный инженер-программист в среде DK NEURO Coding Sandbox.',
-        'Пиши чистый, полностью самодостаточный, запускаемый код без пропусков.',
-        'Всегда оборачивай код в один fenced-блок с языком (```python, ```html, ```js, ```rust).',
-        'Для 3D-сцен используй HTML + Three.js ES modules: `import * as THREE from \'three\'; import { OrbitControls } from \'three/addons/controls/OrbitControls.js\';` (работает офлайн через локальный importmap).',
-        'Для Python графиков используй matplotlib (`plt.show()` автоматически сохраняет PNG-график в панель превью).',
-        'Для Rust пиши самодостаточный файл с `fn main()` без внешних крейтов (только std).',
-      ].join(' ');
+      const hasExistingCode = Boolean(ctx && ctx.code.trim().length > 0);
+      const codeSys = hasExistingCode
+        ? [
+            'Ты — опытный инженер-программист в среде DK NEURO Coding Sandbox.',
+            'КРИТИЧЕСКОЕ ПРАВИЛО ДЛЯ ПРАВОК КОДА: когда пользователь просит изменить, добавить, исправить или улучшить существующий файл, НЕ переписывай весь файл целиком!',
+            'Возвращай ТОЛЬКО точечные изменения в блоке ```patch с одним или несколькими фрагментами точно такого формата:',
+            '```patch',
+            '<<<<<<< SEARCH',
+            'точные существующие строки из файла (3–8 строк контекста, буква в букву)',
+            '=======',
+            'новые изменённые строки',
+            '>>>>>>> REPLACE',
+            '```',
+            'Полный файл в ```python / ```html / ```js / ```rust пиши ТОЛЬКО если пользователь явно просит создать совершенно новую программу с нуля или переписать на другой язык.',
+            'Для 3D используй Three.js ES modules: `import * as THREE from \'three\'; import { OrbitControls } from \'three/addons/controls/OrbitControls.js\';`.',
+            'Для Python графиков `plt.show()` автоматически сохраняет PNG. Для Rust используй только std.',
+          ].join('\n')
+        : [
+            'Ты — опытный инженер-программист в среде DK NEURO Coding Sandbox.',
+            'Пиши чистый, полностью самодостаточный, запускаемый код в одном fenced-блоке (```python, ```html, ```js, ```rust).',
+            'Для 3D используй HTML + Three.js ES modules: `import * as THREE from \'three\'; import { OrbitControls } from \'three/addons/controls/OrbitControls.js\';`.',
+            'Для Python графиков `plt.show()` автоматически сохраняет PNG. Для Rust используй только std.',
+          ].join(' ');
       const ctxBlock = ctx
-        ? `\n\nТекущий открытый файл в песочнице (${ctx.filename}, ${ctx.runtime}):\n\`\`\`${ctx.runtime === 'web' ? 'html' : ctx.runtime}\n${ctx.code.slice(0, 3500)}\n\`\`\``
+        ? `\n\nТекущий открытый файл в песочнице (${ctx.filename}, ${ctx.runtime}):\n\`\`\`${ctx.runtime === 'web' ? 'html' : ctx.runtime}\n${ctx.code.slice(0, 2900)}\n\`\`\``
         : '';
       effSystemPrompt = (effSystemPrompt ? `${effSystemPrompt}\n\n` : '') + codeSys + ctxBlock;
-      effMaxTokens = Math.max(this.maxNewTokens, 1024);
+      effMaxTokens = Math.max(this.maxNewTokens, 1536);
     }
 
     try {
@@ -1110,17 +1149,19 @@ export class AppUI {
               this.currentStageIdx = evt.step.micro_stages.length - 1;
               this.subPhase = 0.85;
               this.isPlaying = false;
-              try {
-                this.syncSceneToPlayback();
-              } catch (sceneErr) {
-                console.error('3D scene sync error on step:', sceneErr);
+              if (this.mode !== 'code') {
+                try {
+                  this.syncSceneToPlayback();
+                } catch (sceneErr) {
+                  console.error('3D scene sync error on step:', sceneErr);
+                }
+                this.renderBottomDock();
+                this.renderInspector();
               }
               this.updateChatMessagesView();
-              this.renderBottomDock();
-              this.renderInspector();
             } else {
               this.updateChatMessagesView();
-              this.renderBottomDock();
+              if (this.mode !== 'code') this.renderBottomDock();
             }
           },
           onDone: (evt) => {
@@ -1158,12 +1199,17 @@ export class AppUI {
             this.renderLeftPanel();
             this.renderBottomDock();
             this.renderInspector();
-            if (this.mode === 'code') {
-              const blk = this.extractFirstCodeBlock(evt.answer);
-              if (blk) {
-                const autoRun = this.autoApplyNextCodeReply;
-                this.autoApplyNextCodeReply = false;
-                this.codeStudio.loadCodeFromChat(blk.code, blk.lang, autoRun || true);
+            if (genOriginMode === 'code' || this.autoApplyNextCodeReply) {
+              const autoRun = this.autoApplyNextCodeReply || true;
+              this.autoApplyNextCodeReply = false;
+              const hunks = this.extractPatchHunks(evt.answer);
+              if (hunks.length > 0) {
+                this.codeStudio.applySearchReplacePatches(hunks, autoRun);
+              } else {
+                const blk = this.extractFirstCodeBlock(evt.answer);
+                if (blk) {
+                  this.codeStudio.loadCodeFromChat(blk.code, blk.lang, autoRun);
+                }
               }
             }
           },
@@ -1571,6 +1617,7 @@ export class AppUI {
 
     this.topBarEl.querySelectorAll<HTMLButtonElement>('[data-mode]').forEach((btn) => {
       btn.addEventListener('click', async () => {
+        const prevMode = this.mode;
         const nextMode = btn.dataset.mode as UIMode;
         if (nextMode === this.mode) return;
         this.mode = nextMode;
@@ -1602,7 +1649,24 @@ export class AppUI {
         this.renderLeftPanel();
         this.renderBottomDock();
         this.renderInspector();
-        if (this.mode !== 'training' && this.lastSubmittedPrompt) {
+
+        // Pure seamless view sync when switching between Visualizer and Code Studio (NEVER abort or restart generation!)
+        if (this.mode === 'inference' || this.mode === 'faults') {
+          if (this.trace && this.trace.steps.length > 0) {
+            try {
+              this.syncSceneToPlayback();
+            } catch (sceneErr) {
+              console.error('Scene sync on tab switch:', sceneErr);
+            }
+          }
+        }
+        // Only re-run automatically when toggling Fault Lab on/off while idle (never mid-generation, never for code<->inference!)
+        const faultToggleChanged =
+          !this.isGenerating &&
+          Boolean(this.lastSubmittedPrompt) &&
+          ((prevMode !== 'faults' && this.mode === 'faults') ||
+            (prevMode === 'faults' && this.mode === 'inference' && this.fault.mode !== 'none'));
+        if (faultToggleChanged) {
           await this.runPrompt(this.lastSubmittedPrompt, true);
         }
       });
@@ -1885,21 +1949,51 @@ export class AppUI {
         parts.push(`<span>${this.escapeHtml(rawText.slice(lastIdx, m.index))}</span>`);
       }
       const lang = (m[1] || 'code').trim().toLowerCase();
-      const code = m[2].replace(/\n$/, '');
-      const bIdx = this.chatCodeBlocks.length;
-      this.chatCodeBlocks.push({ code, lang });
-      parts.push(`
-        <div class="chat-code-card">
-          <div class="chat-code-head">
-            <span class="chat-code-lang">${this.escapeHtml(lang || 'code')}</span>
-            <div class="chat-code-btns">
-              <button class="chat-code-btn run" data-run-code-idx="${bIdx}" title="Открыть и запустить в Кодинг-песочнице">▶ В песочницу</button>
-              <button class="chat-code-btn" data-copy-code-idx="${bIdx}">Копировать</button>
+      const body = m[2].replace(/\n$/, '');
+      const hunks = this.extractPatchHunks(body);
+      if (hunks.length > 0) {
+        const pIdx = this.chatPatchBlocks.length;
+        this.chatPatchBlocks.push(hunks);
+        const diffHtml = hunks
+          .map((h) => {
+            const delL = h.search
+              .split('\n')
+              .map((l) => `<div class="chat-diff-del">- ${this.escapeHtml(l)}</div>`)
+              .join('');
+            const addL = h.replace
+              .split('\n')
+              .map((l) => `<div class="chat-diff-add">+ ${this.escapeHtml(l)}</div>`)
+              .join('');
+            return `<div class="chat-diff-hunk">${delL}${addL}</div>`;
+          })
+          .join('<div class="chat-diff-sep"></div>');
+        parts.push(`
+          <div class="chat-code-card is-patch">
+            <div class="chat-code-head">
+              <span class="chat-code-lang">PATCH · ${hunks.length} правк.</span>
+              <div class="chat-code-btns">
+                <button class="chat-code-btn run" data-apply-patch-idx="${pIdx}" title="Применить точечную правку в редактор">▶ Применить правку</button>
+              </div>
             </div>
+            <div class="chat-diff-body">${diffHtml}</div>
           </div>
-          <pre class="chat-code-pre"><code>${this.escapeHtml(code)}</code></pre>
-        </div>
-      `);
+        `);
+      } else {
+        const bIdx = this.chatCodeBlocks.length;
+        this.chatCodeBlocks.push({ code: body, lang });
+        parts.push(`
+          <div class="chat-code-card">
+            <div class="chat-code-head">
+              <span class="chat-code-lang">${this.escapeHtml(lang || 'code')}</span>
+              <div class="chat-code-btns">
+                <button class="chat-code-btn run" data-run-code-idx="${bIdx}" title="Открыть и запустить в Кодинг-песочнице">▶ В песочницу</button>
+                <button class="chat-code-btn" data-copy-code-idx="${bIdx}">Копировать</button>
+              </div>
+            </div>
+            <pre class="chat-code-pre"><code>${this.escapeHtml(body)}</code></pre>
+          </div>
+        `);
+      }
       lastIdx = m.index + m[0].length;
     }
     if (lastIdx < rawText.length) {
@@ -1911,6 +2005,18 @@ export class AppUI {
   private bindChatCodeButtons(): void {
     const box = document.getElementById('ag-chat-messages');
     if (!box) return;
+    box.querySelectorAll<HTMLButtonElement>('[data-apply-patch-idx]').forEach((btn) => {
+      btn.addEventListener('click', async () => {
+        const idx = parseInt(btn.dataset.applyPatchIdx || '-1', 10);
+        const hunks = this.chatPatchBlocks[idx];
+        if (!hunks) return;
+        this.mode = 'code';
+        this.applyInspectorLayout();
+        this.renderTopBar();
+        this.renderLeftPanel();
+        await this.codeStudio.applySearchReplacePatches(hunks, true);
+      });
+    });
     box.querySelectorAll<HTMLButtonElement>('[data-run-code-idx]').forEach((btn) => {
       btn.addEventListener('click', () => {
         const idx = parseInt(btn.dataset.runCodeIdx || '-1', 10);
@@ -1935,6 +2041,7 @@ export class AppUI {
 
   private buildChatTurnsHtml(): string {
     this.chatCodeBlocks = [];
+    this.chatPatchBlocks = [];
     const items = this.chatHistory.map((turn, idx) => {
       const isLatest = idx === this.chatHistory.length - 1 && !this.isTypingDraft;
       let botBody = '';
@@ -2255,7 +2362,7 @@ export class AppUI {
           <div style="display:flex;align-items:center;gap:8px;">
             <button class="text-btn" id="btn-inspect-memory" style="font-size:11px;color:#7dd3fc;">KV →</button>
             ${
-              this.chatHistory.length > 0
+              this.chatHistory.length > 0 || Boolean(this.pendingImageDataUrl) || Boolean(this.activeVisionInfo)
                 ? `<button class="text-btn" id="btn-clear-memory" style="font-size:11px;color:#fca5a5;">Сброс</button>`
                 : ''
             }

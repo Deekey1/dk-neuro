@@ -71,7 +71,7 @@ class GenerateRequest(BaseModel):
     top_p: float = Field(default=0.95, ge=0.05, le=1.0)
     min_p: float = Field(default=0.0, ge=0.0, le=0.95)
     repetition_penalty: float = Field(default=1.05, ge=1.0, le=2.5)
-    system_prompt: Optional[str] = Field(default=None, max_length=4000)
+    system_prompt: Optional[str] = Field(default=None, max_length=24000)
     rag_context: Optional[str] = Field(default=None, max_length=4000)
     images: list[str] = Field(default_factory=list)
     fault: FaultInput = Field(default_factory=FaultInput)

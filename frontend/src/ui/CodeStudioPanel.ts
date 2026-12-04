@@ -13,6 +13,19 @@ import type {
   SandboxRuntime,
 } from '../types';
 
+export interface PatchHunk {
+  search: string;
+  replace: string;
+}
+
+export interface PatchApplyResult {
+  applied: number;
+  failed: number;
+  addedLines: number;
+  removedLines: number;
+  firstChangedLine: number;
+}
+
 export interface CodeStudioCallbacks {
   onRequestFixWithLLM: (code: string, filename: string, runtime: SandboxRuntime, errorLog: string) => void;
   onActiveFileChanged?: (filename: string, runtime: SandboxRuntime) => void;
@@ -57,6 +70,9 @@ export class CodeStudioPanel {
   private artifacts: SandboxArtifact[] = [];
   private iframeHtmlDoc: string | null = null;
   private iframeMsgBound = false;
+  private undoStack: Array<{ path: string; prevCode: string; label: string }> = [];
+  private patchBannerText = '';
+  private patchFlashTimer: number | null = null;
 
   constructor(hostEl: HTMLElement, callbacks: CodeStudioCallbacks) {
     this.hostEl = hostEl;
@@ -128,10 +144,15 @@ export class CodeStudioPanel {
     }
     if (!this.sessionId) return;
 
+    if (this.activePath === fname && this.editorContent && this.editorContent !== code) {
+      this.pushUndo(fname, this.editorContent, 'перезапись файла');
+    }
+
     this.runtime = rt;
     this.activePath = fname;
     this.editorContent = code;
     this.isDirty = false;
+    this.patchBannerText = `Файл ${fname} обновлён целиком`;
     await saveSandboxFile(this.sessionId, fname, code);
     const listed = await listSandboxFiles(this.sessionId);
     this.files = listed.files;
@@ -139,6 +160,158 @@ export class CodeStudioPanel {
     if (autoRun) {
       await this.runActiveCode();
     }
+  }
+
+  private pushUndo(path: string, prevCode: string, label: string): void {
+    this.undoStack.push({ path, prevCode, label });
+    if (this.undoStack.length > 15) this.undoStack.shift();
+  }
+
+  public async undoLastEdit(): Promise<void> {
+    const rec = this.undoStack.pop();
+    if (!rec || !this.sessionId) return;
+    this.activePath = rec.path;
+    this.editorContent = rec.prevCode;
+    this.runtime = this.inferRuntime(rec.path, this.runtime);
+    this.isDirty = false;
+    this.patchBannerText = `↶ Откачено: ${rec.label}`;
+    await saveSandboxFile(this.sessionId, rec.path, rec.prevCode);
+    const listed = await listSandboxFiles(this.sessionId);
+    this.files = listed.files;
+    this.render();
+    await this.runActiveCode();
+  }
+
+  /**
+   * Applies surgical SEARCH/REPLACE hunks directly inside the active file without rewriting untouched lines.
+   * Uses exact match first, then whitespace-trimmed line-span matching as fallback.
+   */
+  public async applySearchReplacePatches(
+    hunks: PatchHunk[],
+    autoRun = true,
+  ): Promise<PatchApplyResult> {
+    if (!this.sessionId) {
+      await this.ensureInitialized(this.runtime);
+    }
+    if (!this.sessionId || hunks.length === 0) {
+      return { applied: 0, failed: hunks.length, addedLines: 0, removedLines: 0, firstChangedLine: 1 };
+    }
+
+    const original = this.editorContent;
+    let updated = original;
+    let applied = 0;
+    let failed = 0;
+    let addedLines = 0;
+    let removedLines = 0;
+    let firstChangedLine = 1;
+
+    for (const h of hunks) {
+      const searchClean = h.search.replace(/\r\n/g, '\n');
+      const replaceClean = h.replace.replace(/\r\n/g, '\n');
+      if (!searchClean.trim()) {
+        // Pure append if search is empty
+        const prefix = updated.endsWith('\n') || !updated ? '' : '\n';
+        firstChangedLine = updated.split('\n').length + 1;
+        updated = updated + prefix + replaceClean;
+        applied++;
+        addedLines += replaceClean.split('\n').length;
+        continue;
+      }
+
+      // 1) Exact match
+      const exactIdx = updated.indexOf(searchClean);
+      if (exactIdx >= 0) {
+        if (applied === 0) {
+          firstChangedLine = updated.slice(0, exactIdx).split('\n').length;
+        }
+        updated = updated.slice(0, exactIdx) + replaceClean + updated.slice(exactIdx + searchClean.length);
+        applied++;
+        removedLines += searchClean.split('\n').length;
+        addedLines += replaceClean.split('\n').length;
+        continue;
+      }
+
+      // 2) Line-trimmed fuzzy match (handles minor indentation/trailing-space drift cleanly)
+      const docLines = updated.split('\n');
+      const srchLines = searchClean.split('\n');
+      while (srchLines.length > 0 && srchLines[0].trim() === '') srchLines.shift();
+      while (srchLines.length > 0 && srchLines[srchLines.length - 1].trim() === '') srchLines.pop();
+      if (srchLines.length === 0) {
+        failed++;
+        continue;
+      }
+
+      let foundAt = -1;
+      for (let i = 0; i <= docLines.length - srchLines.length; i++) {
+        let ok = true;
+        for (let j = 0; j < srchLines.length; j++) {
+          if (docLines[i + j].trim() !== srchLines[j].trim()) {
+            ok = false;
+            break;
+          }
+        }
+        if (ok) {
+          foundAt = i;
+          break;
+        }
+      }
+
+      if (foundAt >= 0) {
+        if (applied === 0) firstChangedLine = foundAt + 1;
+        const repLines = replaceClean.split('\n');
+        docLines.splice(foundAt, srchLines.length, ...repLines);
+        updated = docLines.join('\n');
+        applied++;
+        removedLines += srchLines.length;
+        addedLines += repLines.length;
+      } else {
+        failed++;
+      }
+    }
+
+    if (applied > 0 && updated !== original) {
+      this.pushUndo(this.activePath, original, `правки (${applied} бл.)`);
+      this.editorContent = updated;
+      this.isDirty = false;
+      this.patchBannerText = `✦ Точечная правка (${applied} бл. · +${addedLines} / -${removedLines} стр.${failed > 0 ? ` · не найдено: ${failed}` : ''})`;
+      await saveSandboxFile(this.sessionId, this.activePath, updated);
+      const listed = await listSandboxFiles(this.sessionId);
+      this.files = listed.files;
+      this.render();
+      this.scrollEditorToLine(firstChangedLine);
+      this.flashPatchedEditor();
+      if (autoRun) {
+        await this.runActiveCode();
+      }
+    } else if (failed > 0) {
+      this.patchBannerText = `⚠ Не удалось точно сопоставить фрагмент правки (${failed}) — код не изменён`;
+      this.consoleEntries.push({
+        kind: 'stderr',
+        text: `⚠ Патч не применён: фрагмент SEARCH не совпал с текущим файлом ${this.activePath}.\n`,
+      });
+      this.render();
+    }
+
+    return { applied, failed, addedLines, removedLines, firstChangedLine };
+  }
+
+  private scrollEditorToLine(lineNum: number): void {
+    const ta = document.getElementById('cs-textarea') as HTMLTextAreaElement | null;
+    const gut = document.getElementById('cs-gutter');
+    if (!ta) return;
+    const targetTop = Math.max(0, (lineNum - 4) * 18.6);
+    ta.scrollTop = targetTop;
+    if (gut) gut.scrollTop = targetTop;
+  }
+
+  private flashPatchedEditor(): void {
+    const pane = this.hostEl.querySelector('.cs-editor-pane');
+    if (!pane) return;
+    pane.classList.add('patched');
+    if (this.patchFlashTimer !== null) window.clearTimeout(this.patchFlashTimer);
+    this.patchFlashTimer = window.setTimeout(() => {
+      pane.classList.remove('patched');
+    }, 1400);
   }
 
   private runtimeFromLang(lang: string, code: string): SandboxRuntime {
@@ -504,6 +677,11 @@ export class CodeStudioPanel {
               ✦ Исправить в LLM
             </button>
             ${
+              this.undoStack.length > 0
+                ? `<button class="cs-btn undo" id="cs-btn-undo" title="Откатить последнюю правку файла">↶ Откатить</button>`
+                : ''
+            }
+            ${
               this.isRunning
                 ? `<button class="cs-btn stop" id="cs-btn-stop">■ Стоп</button>`
                 : `<button class="cs-btn run" id="cs-btn-run" title="Запустить (Cmd+Enter)">▶ Запустить</button>`
@@ -511,6 +689,11 @@ export class CodeStudioPanel {
             <button class="cs-btn" id="cs-btn-reset" title="Сбросить на шаблон текущего языка">Шаблон</button>
           </div>
         </div>
+        ${
+          this.patchBannerText
+            ? `<div class="cs-patch-banner"><span>${this.esc(this.patchBannerText)}</span><button class="cs-mini-btn" id="cs-btn-dismiss-patch">×</button></div>`
+            : ''
+        }
 
         <div class="cs-workspace">
           <div class="cs-editor-pane">
@@ -576,6 +759,11 @@ export class CodeStudioPanel {
     document.getElementById('cs-btn-run')?.addEventListener('click', () => this.runActiveCode());
     document.getElementById('cs-btn-stop')?.addEventListener('click', () => this.stopRun());
     document.getElementById('cs-btn-reset')?.addEventListener('click', () => this.switchTemplate(this.runtime));
+    document.getElementById('cs-btn-undo')?.addEventListener('click', () => this.undoLastEdit());
+    document.getElementById('cs-btn-dismiss-patch')?.addEventListener('click', () => {
+      this.patchBannerText = '';
+      this.render();
+    });
     document.getElementById('cs-btn-clear-log')?.addEventListener('click', () => {
       this.consoleEntries = [];
       this.renderConsoleOnly();
