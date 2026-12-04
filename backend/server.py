@@ -1,5 +1,6 @@
 from __future__ import annotations
 import asyncio
+import inspect
 import json
 import threading
 from pathlib import Path
@@ -7,19 +8,24 @@ from typing import Optional, Dict, Any, AsyncIterator
 
 from fastapi import FastAPI, HTTPException, Request, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import StreamingResponse
+from fastapi.responses import FileResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
+from dk_neuro.code_sandbox import CodeSandboxManager
 from dk_neuro.config import FaultConfig
 from dk_neuro.dataset import SUGGESTED_PROMPTS
 from dk_neuro.knowledge import COMPONENT_KNOWLEDGE, FAULT_KNOWLEDGE
 from dk_neuro.trainer import DKNeuroEngine
+from dk_neuro.vision_analyzer import analyze_image_b64, compute_step_vision_focus
 
 
+REPO_ROOT = Path(__file__).resolve().parent.parent
 CKPT_DIR = Path(__file__).resolve().parent / "checkpoints"
+SANDBOX_DIR = Path(__file__).resolve().parent / "sandbox_workspaces"
 engine = DKNeuroEngine(CKPT_DIR)
 engine.init_or_load()
+sandbox = CodeSandboxManager(SANDBOX_DIR, REPO_ROOT)
 gpu_lock = asyncio.Lock()
 
 app = FastAPI(title="DK NEURO Educational LLM API", version="1.0.0")
@@ -53,22 +59,42 @@ class FaultInput(BaseModel):
 
 
 class ChatTurnInput(BaseModel):
-    prompt: str = Field(default="", max_length=600)
-    answer: str = Field(default="", max_length=2000)
+    prompt: str = Field(default="", max_length=4000)
+    answer: str = Field(default="", max_length=12000)
 
 
 class GenerateRequest(BaseModel):
-    prompt: str = Field(..., min_length=1, max_length=500)
-    max_new_tokens: int = Field(default=180, ge=1, le=512)
+    prompt: str = Field(default="", max_length=16000)
+    max_new_tokens: int = Field(default=180, ge=1, le=2048)
     temperature: float = Field(default=0.05, ge=0.01, le=3.0)
     top_k: int = Field(default=8, ge=1, le=64)
     top_p: float = Field(default=0.95, ge=0.05, le=1.0)
     min_p: float = Field(default=0.0, ge=0.0, le=0.95)
     repetition_penalty: float = Field(default=1.05, ge=1.0, le=2.5)
-    system_prompt: Optional[str] = Field(default=None, max_length=1000)
-    rag_context: Optional[str] = Field(default=None, max_length=2500)
+    system_prompt: Optional[str] = Field(default=None, max_length=4000)
+    rag_context: Optional[str] = Field(default=None, max_length=4000)
+    images: list[str] = Field(default_factory=list)
     fault: FaultInput = Field(default_factory=FaultInput)
     history: list[ChatTurnInput] = Field(default_factory=list)
+
+
+class VisionAnalyzeRequest(BaseModel):
+    image: str = Field(..., min_length=16)
+
+
+class SandboxCreateRequest(BaseModel):
+    template: str = Field(default="python", max_length=24)
+
+
+class SandboxFileWriteRequest(BaseModel):
+    path: str = Field(..., min_length=1, max_length=200)
+    content: str = Field(default="", max_length=2_000_000)
+
+
+class SandboxRunRequest(BaseModel):
+    runtime: str = Field(default="python", max_length=24)
+    entry: str = Field(..., min_length=1, max_length=200)
+    timeout_sec: int = Field(default=15, ge=2, le=60)
 
 
 class TokenizeRequest(BaseModel):
@@ -283,6 +309,125 @@ def delete_installed_model(model_id: str) -> Dict[str, Any]:
     return engine.library.delete_model(model_id, engine.active_model_id)
 
 
+@app.post("/api/models/{model_id}/ensure_mmproj")
+async def ensure_model_mmproj(model_id: str) -> Dict[str, Any]:
+    return await asyncio.to_thread(engine.library.ensure_mmproj_download, model_id)
+
+
+@app.post("/api/vision/analyze")
+async def analyze_uploaded_image(req: VisionAnalyzeRequest) -> Dict[str, Any]:
+    try:
+        res = await asyncio.to_thread(analyze_image_b64, req.image)
+        native = engine.get_active_native_backend()
+        supports_v = bool(getattr(native, "supports_vision", False)) if native is not None else False
+        out = {k: v for k, v in res.items() if k != "model_data_url"}
+        out["supports_vision"] = supports_v
+        out["vision_mode"] = "native_mmproj" if supports_v else "metadata_only"
+        return out
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=f"Ошибка анализа изображения: {exc}")
+
+
+# --- Isolated Coding Sandbox API (Python, Node.js, Rust, HTML/Three.js) ---
+@app.get("/api/sandbox/vendor/three.module.js")
+def serve_sandbox_three_module():
+    f = sandbox.three_dir / "build" / "three.module.min.js"
+    if not f.exists():
+        f = sandbox.three_dir / "build" / "three.module.js"
+    if not f.exists():
+        raise HTTPException(status_code=404, detail="Local Three.js module not found")
+    return FileResponse(str(f), media_type="application/javascript")
+
+
+@app.get("/api/sandbox/vendor/addons/{subpath:path}")
+def serve_sandbox_three_addon(subpath: str):
+    base = (sandbox.three_dir / "examples" / "jsm").resolve()
+    target = (base / subpath).resolve()
+    if base not in target.parents or not target.exists() or not target.is_file():
+        raise HTTPException(status_code=404, detail="Three.js addon not found")
+    return FileResponse(str(target), media_type="application/javascript")
+
+
+@app.post("/api/sandbox/session")
+def create_sandbox_session(req: SandboxCreateRequest) -> Dict[str, Any]:
+    return sandbox.create_session(req.template)
+
+
+@app.get("/api/sandbox/{session_id}/files")
+def get_sandbox_files(session_id: str) -> Dict[str, Any]:
+    try:
+        return {"files": sandbox.list_files(session_id)}
+    except Exception as exc:
+        raise HTTPException(status_code=404, detail=str(exc))
+
+
+@app.put("/api/sandbox/{session_id}/file")
+def put_sandbox_file(session_id: str, req: SandboxFileWriteRequest) -> Dict[str, Any]:
+    try:
+        return sandbox.write_file(session_id, req.path, req.content)
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+
+@app.delete("/api/sandbox/{session_id}/file")
+def remove_sandbox_file(session_id: str, path: str) -> Dict[str, Any]:
+    try:
+        return sandbox.delete_file(session_id, path)
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+
+@app.post("/api/sandbox/{session_id}/stop")
+def stop_sandbox_run(session_id: str) -> Dict[str, Any]:
+    return sandbox.stop_run(session_id)
+
+
+@app.get("/api/sandbox/{session_id}/artifact/{rel_path:path}")
+def get_sandbox_artifact(session_id: str, rel_path: str):
+    try:
+        target = sandbox.resolve_artifact_path(session_id, rel_path)
+    except Exception as exc:
+        raise HTTPException(status_code=404, detail=str(exc))
+    return FileResponse(str(target))
+
+
+@app.post("/api/sandbox/{session_id}/run")
+async def run_sandbox_stream(session_id: str, req: SandboxRunRequest, request: Request) -> StreamingResponse:
+    async def event_stream() -> AsyncIterator[bytes]:
+        loop = asyncio.get_running_loop()
+        q: asyncio.Queue[Optional[Dict[str, Any]]] = asyncio.Queue()
+
+        def worker() -> None:
+            try:
+                for item in sandbox.run_stream(session_id, req.runtime, req.entry, req.timeout_sec):
+                    loop.call_soon_threadsafe(q.put_nowait, item)
+            except Exception as exc:
+                loop.call_soon_threadsafe(q.put_nowait, {"type": "error", "message": str(exc)})
+            finally:
+                loop.call_soon_threadsafe(q.put_nowait, None)
+
+        fut = loop.run_in_executor(None, worker)
+        try:
+            while True:
+                if await request.is_disconnected():
+                    sandbox.stop_run(session_id)
+                item = await q.get()
+                if item is None:
+                    break
+                yield (json.dumps(item, ensure_ascii=False) + "\n").encode("utf-8")
+        except asyncio.CancelledError:
+            sandbox.stop_run(session_id)
+            raise
+        finally:
+            await asyncio.wrap_future(fut)
+
+    return StreamingResponse(
+        event_stream(),
+        media_type="application/x-ndjson",
+        headers={"Cache-Control": "no-cache, no-transform", "X-Accel-Buffering": "no"},
+    )
+
+
 @app.post("/api/model/load_ultra")
 async def load_ultra_if_present() -> Dict[str, Any]:
     if engine._switching_model:
@@ -354,10 +499,15 @@ async def generate_trace(req: GenerateRequest) -> Dict[str, Any]:
         hist_dicts = [{"prompt": h.prompt, "answer": h.answer} for h in req.history[-8:]]
 
         native = engine.get_active_native_backend()
+        eff_prompt = req.prompt.strip() or ("Опиши подробно это изображение." if req.images else "Привет")
         if native is not None:
+            sig = inspect.signature(native.generate_full_trace)
+            extra_kw: Dict[str, Any] = {}
+            if "images" in sig.parameters:
+                extra_kw["images"] = req.images
             return await asyncio.to_thread(
                 native.generate_full_trace,
-                req.prompt.strip(),
+                eff_prompt,
                 req.max_new_tokens,
                 req.temperature,
                 req.top_k,
@@ -368,12 +518,13 @@ async def generate_trace(req: GenerateRequest) -> Dict[str, Any]:
                 req.repetition_penalty,
                 req.system_prompt,
                 req.rag_context,
+                **extra_kw,
             )
 
         assert engine.model is not None
         return await asyncio.to_thread(
             engine.model.generate_full_trace,
-            req.prompt.strip(),
+            eff_prompt,
             engine.tokenizer,
             req.max_new_tokens,
             req.temperature,
@@ -410,14 +561,32 @@ async def generate_trace_stream(req: GenerateRequest, request: Request) -> Strea
                 ).encode("utf-8")
                 return
             native = engine.get_active_native_backend()
+            eff_prompt = req.prompt.strip() or ("Подробно проанализируй это изображение." if req.images else "Привет")
             if native is not None:
                 loop = asyncio.get_running_loop()
                 q: asyncio.Queue[Optional[Dict[str, Any]]] = asyncio.Queue()
 
                 def worker() -> None:
                     try:
-                        for item in native.iter_generate_trace(
-                            prompt=req.prompt.strip(),
+                        sig = inspect.signature(native.iter_generate_trace)
+                        accepts_images = "images" in sig.parameters
+                        fallback_vis_info: Optional[Dict[str, Any]] = None
+                        prompt_for_model = eff_prompt
+                        if req.images and not accepts_images:
+                            try:
+                                fallback_vis_info = analyze_image_b64(req.images[0])
+                                prompt_for_model = (
+                                    f"[Прикреплено изображение {fallback_vis_info['orig_width']}×{fallback_vis_info['orig_height']}, "
+                                    f"доминирующие цвета: {', '.join(fallback_vis_info['dominant_colors'])}. "
+                                    f"Примечание: текущая модель текстовая и не видит пиксели — вежливо предупреди пользователя "
+                                    f"и предложи переключиться на мультимодальную модель Qwen4-35B-A3B (GGUF + mmproj).]\n"
+                                    + eff_prompt
+                                )
+                            except Exception:
+                                fallback_vis_info = None
+
+                        kw: Dict[str, Any] = dict(
+                            prompt=prompt_for_model,
                             max_new_tokens=req.max_new_tokens,
                             temperature=req.temperature,
                             top_k=req.top_k,
@@ -429,7 +598,26 @@ async def generate_trace_stream(req: GenerateRequest, request: Request) -> Strea
                             repetition_penalty=req.repetition_penalty,
                             system_prompt=req.system_prompt,
                             rag_context=req.rag_context,
-                        ):
+                        )
+                        if accepts_images:
+                            kw["images"] = req.images
+
+                        for item in native.iter_generate_trace(**kw):
+                            if fallback_vis_info is not None:
+                                if item.get("type") == "init" and not item.get("vision_init"):
+                                    vi = {k: v for k, v in fallback_vis_info.items() if k != "model_data_url"}
+                                    vi["supports_vision"] = False
+                                    vi["vision_mode"] = "metadata_only"
+                                    item["vision_init"] = vi
+                                elif item.get("type") == "step" and isinstance(item.get("step"), dict):
+                                    st = item["step"]
+                                    if not st.get("vision"):
+                                        st["vision"] = compute_step_vision_focus(
+                                            fallback_vis_info,
+                                            str(item.get("token_display") or ""),
+                                            int(st.get("step_idx") or 0),
+                                            mode="metadata_only",
+                                        )
                             loop.call_soon_threadsafe(q.put_nowait, item)
                     except Exception as exc:
                         loop.call_soon_threadsafe(

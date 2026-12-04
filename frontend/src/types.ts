@@ -5,6 +5,8 @@ export interface DKNeuroConfig {
   is_gguf?: boolean;
   quant_tag?: string;
   has_engram?: boolean;
+  supports_vision?: boolean;
+  mmproj_name?: string | null;
   telemetry_mode?: string;
   is_looped?: boolean;
   is_moe?: boolean;
@@ -252,6 +254,65 @@ export interface RagTrace {
   top_attended_tokens: Array<{ display: string; weight: number }>;
 }
 
+export interface VisionPatchInfo {
+  idx: number;
+  row: number;
+  col: number;
+  hex: string;
+  rgb: [number, number, number];
+  luma: number;
+  edge: number;
+  contrast: number;
+  saturation: number;
+  saliency: number;
+}
+
+export interface VisionTokenSummary {
+  idx: number;
+  label: string;
+  hex: string;
+  rgb: [number, number, number];
+  saliency: number;
+  source_patches: number[];
+  center: [number, number];
+}
+
+export interface VisionInitInfo {
+  image_id: string;
+  orig_width: number;
+  orig_height: number;
+  width: number;
+  height: number;
+  aspect: number;
+  patch_size_px: number;
+  spatial_merge: number;
+  raw_patches: [number, number];
+  merged_grid: [number, number];
+  vision_tokens_count: number;
+  grid_cols: number;
+  grid_rows: number;
+  patches: VisionPatchInfo[];
+  top_salient_indices: number[];
+  visual_tokens: VisionTokenSummary[];
+  dominant_colors: string[];
+  mean_brightness: number;
+  mean_edge_density: number;
+  preview_data_url: string;
+  supports_vision?: boolean;
+  vision_mode?: 'native_mmproj' | 'metadata_only' | 'none';
+  mmproj_name?: string | null;
+}
+
+export interface VisionStepTrace {
+  active: boolean;
+  mode: string;
+  patch_weights: number[];
+  visual_token_weights: number[];
+  top_focus_patches: number[];
+  active_visual_token_idx?: number;
+  vision_attention_share: number;
+}
+
 export interface AttnSinkTrace {
   mean_sink_share: number;
   layer_sink_shares: number[];
@@ -338,6 +399,7 @@ export interface TokenStepTrace {
   sampling: SamplingInfo;
   memory?: StepMemoryInfo;
   rag?: RagTrace | null;
+  vision?: VisionStepTrace | null;
   attn_sink?: AttnSinkTrace;
   causal_matrix?: CausalMatrixTrace;
   loop_core?: LoopCoreTrace | null;
@@ -356,6 +418,7 @@ export interface GenerateTraceResponse {
   prompt: string;
   answer: string;
   tokenization: TokenizationTrace;
+  vision_init?: VisionInitInfo | null;
   generated_token_ids: number[];
   generated_tokens: string[];
   steps: TokenStepTrace[];
@@ -548,6 +611,10 @@ export interface LibraryModelEntry {
   features_3d?: string[];
   installed: boolean;
   active: boolean;
+  supports_vision?: boolean;
+  has_mmproj?: boolean;
+  mmproj_filename?: string | null;
+  missing_mmproj?: boolean;
   fit: ModelFitInfo;
   download: ModelDownloadJob | null;
   hf_url?: string | null;
@@ -623,6 +690,8 @@ export interface RemoteInspectResponse {
   engine_type?: string;
   model_type?: string;
   is_gguf?: boolean;
+  has_vision?: boolean;
+  mmproj_filename?: string | null;
   selected_quant?: string;
   gguf_quants?: GgufQuantOption[];
   layers?: number;
@@ -665,6 +734,7 @@ export interface InspectedElement {
     | 'expert_atlas'
     | 'sampling_filters'
     | 'rag'
+    | 'vision'
     | 'attribution'
     | 'loop_core'
     | 'param_temperature'
@@ -679,4 +749,46 @@ export interface InspectedElement {
   candidateIdx?: number;
   memoryTurnIdx?: number;
   label: string;
+}
+
+export type SandboxRuntime = 'python' | 'web' | 'node' | 'rust';
+
+export interface SandboxFileInfo {
+  path: string;
+  size: number;
+  is_binary: boolean;
+  content?: string;
+}
+
+export interface SandboxArtifact {
+  path: string;
+  size: number;
+  kind: 'image' | 'html' | 'svg' | 'text' | 'other';
+  url: string;
+}
+
+export interface SandboxCapabilities {
+  python: boolean;
+  node: boolean;
+  rust: boolean;
+  seatbelt: boolean;
+  threejs_local: boolean;
+}
+
+export interface SandboxSessionResponse {
+  session_id: string;
+  files: SandboxFileInfo[];
+  capabilities: SandboxCapabilities;
+}
+
+export interface SandboxRunStreamEvent {
+  type: 'start' | 'stdout' | 'stderr' | 'done' | 'error';
+  text?: string;
+  runtime?: SandboxRuntime;
+  entry?: string;
+  exit_code?: number;
+  duration_ms?: number;
+  timed_out?: boolean;
+  artifacts?: SandboxArtifact[];
+  message?: string;
 }

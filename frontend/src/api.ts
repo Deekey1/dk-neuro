@@ -6,9 +6,14 @@ import type {
   ModelsLibraryResponse,
   RemoteInspectResponse,
   RemoteSearchResponse,
+  SandboxFileInfo,
+  SandboxRunStreamEvent,
+  SandboxRuntime,
+  SandboxSessionResponse,
   TokenStepTrace,
   TokenizationTrace,
   TrainStepRecord,
+  VisionInitInfo,
 } from './types';
 
 export async function fetchModelInfo(): Promise<ModelInfoResponse> {
@@ -28,6 +33,7 @@ export async function streamGenerateTrace(
     repetition_penalty?: number;
     system_prompt?: string | null;
     rag_context?: string | null;
+    images?: string[];
     fault?: FaultConfig;
     history?: Array<{ prompt: string; answer: string }>;
   },
@@ -35,6 +41,7 @@ export async function streamGenerateTrace(
     onInit: (evt: {
       prompt: string;
       tokenization: TokenizationTrace;
+      vision_init?: VisionInitInfo | null;
       fault: FaultConfig;
       model_params: ModelInfoResponse['params'];
     }) => void;
@@ -248,6 +255,102 @@ export async function deleteInstalledModel(
   });
   if (!res.ok) throw new Error(`Delete error: ${res.status}`);
   return res.json();
+}
+
+export async function ensureModelMmproj(
+  model_id: string,
+): Promise<{ status: string; mmproj?: string; job?: ModelDownloadJob }> {
+  const res = await fetch(`/api/models/${encodeURIComponent(model_id)}/ensure_mmproj`, {
+    method: 'POST',
+  });
+  if (!res.ok) throw new Error(`Ensure mmproj error: ${res.status}`);
+  return res.json();
+}
+
+export async function analyzeVisionImage(imageDataUrl: string): Promise<VisionInitInfo> {
+  const res = await fetch('/api/vision/analyze', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ image: imageDataUrl }),
+  });
+  if (!res.ok) throw new Error(`Vision analyze error: ${res.status}`);
+  return res.json();
+}
+
+// --- Coding Sandbox API ---
+export async function createSandboxSession(template: SandboxRuntime = 'python'): Promise<SandboxSessionResponse> {
+  const res = await fetch('/api/sandbox/session', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ template }),
+  });
+  if (!res.ok) throw new Error(`Sandbox session error: ${res.status}`);
+  return res.json();
+}
+
+export async function listSandboxFiles(sessionId: string): Promise<{ files: SandboxFileInfo[] }> {
+  const res = await fetch(`/api/sandbox/${encodeURIComponent(sessionId)}/files`);
+  if (!res.ok) throw new Error(`Sandbox list files error: ${res.status}`);
+  return res.json();
+}
+
+export async function saveSandboxFile(
+  sessionId: string,
+  path: string,
+  content: string,
+): Promise<{ status: string; path: string; size: number }> {
+  const res = await fetch(`/api/sandbox/${encodeURIComponent(sessionId)}/file`, {
+    method: 'PUT',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ path, content }),
+  });
+  if (!res.ok) throw new Error(`Sandbox save error: ${res.status}`);
+  return res.json();
+}
+
+export async function deleteSandboxFile(sessionId: string, path: string): Promise<{ status: string }> {
+  const res = await fetch(
+    `/api/sandbox/${encodeURIComponent(sessionId)}/file?path=${encodeURIComponent(path)}`,
+    { method: 'DELETE' },
+  );
+  if (!res.ok) throw new Error(`Sandbox delete error: ${res.status}`);
+  return res.json();
+}
+
+export async function stopSandboxRun(sessionId: string): Promise<{ status: string }> {
+  const res = await fetch(`/api/sandbox/${encodeURIComponent(sessionId)}/stop`, { method: 'POST' });
+  if (!res.ok) throw new Error(`Sandbox stop error: ${res.status}`);
+  return res.json();
+}
+
+export async function streamSandboxRun(
+  sessionId: string,
+  params: { runtime: SandboxRuntime; entry: string; timeout_sec?: number },
+  onEvent: (evt: SandboxRunStreamEvent) => void,
+  signal?: AbortSignal,
+): Promise<void> {
+  const res = await fetch(`/api/sandbox/${encodeURIComponent(sessionId)}/run`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(params),
+    signal,
+  });
+  if (!res.ok || !res.body) throw new Error(`Sandbox run error: ${res.status}`);
+  const reader = res.body.getReader();
+  const decoder = new TextDecoder('utf-8');
+  let buf = '';
+  while (true) {
+    const { value, done } = await reader.read();
+    if (done) break;
+    buf += decoder.decode(value, { stream: true });
+    let nl: number;
+    while ((nl = buf.indexOf('\n')) >= 0) {
+      const line = buf.slice(0, nl).trim();
+      buf = buf.slice(nl + 1);
+      if (!line) continue;
+      onEvent(JSON.parse(line));
+    }
+  }
 }
 
 export class TrainSocket {

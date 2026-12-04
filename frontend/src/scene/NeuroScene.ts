@@ -20,10 +20,12 @@ import type {
   TokenMeta,
   TokenStepTrace,
   TrainStepRecord,
+  VisionInitInfo,
 } from '../types';
 import { PersistentParticlePool, type BezierStreamSpec } from './ParticlePool';
 import { PersistentFlowLines, type FlowLineSpec } from './PersistentFlowLines';
 import { PersistentTokenRunway, type TokenVisualTarget } from './TokenRunway';
+import { VisionStage3D } from './VisionStage3D';
 
 export type ScenePhase = 'idle' | 'tokenizing' | 'prefill' | 'active';
 
@@ -349,6 +351,7 @@ export class NeuroScene {
   // Persistent GPU particle pool, morphing flow lines & smooth token runway
   private particlePool!: PersistentParticlePool;
   private tokenRunway!: PersistentTokenRunway;
+  private visionStage!: VisionStage3D;
   private attnFlowGroup = new THREE.Group();
   private moeFlowGroup = new THREE.Group();
   private dynamicFlowGroup = new THREE.Group();
@@ -592,6 +595,13 @@ export class NeuroScene {
         this.clickableMap.delete(obj);
       },
       onSelect: (el, pos) => this.selectAndFocus(el, pos),
+    });
+
+    this.visionStage = new VisionStage3D(this.scene, {
+      onRegisterClickable: (obj, el, pos, boxSize) => this.registerClickable(obj, el, pos, boxSize),
+      onUnregisterClickable: (obj) => {
+        this.clickableMap.delete(obj);
+      },
     });
 
     this.buildAmbientDustField();
@@ -870,10 +880,28 @@ export class NeuroScene {
     ];
   }
 
+  public setVisionImage(info: VisionInitInfo | null): void {
+    this.visionStage.setVisionImage(info);
+    if (info && !this.userHasMovedCamera && this.phase === 'idle') {
+      // Gently widen framing so both the 3D Vision Plate (left) and PROMPT > (center) shine cleanly
+      this.desiredTarget.set(-3.2, 1.0, 2.4);
+      this.desiredCamPos.set(-3.6, 3.8, 25.5);
+      this.isAnimatingTarget = true;
+      this.isAnimatingCamera = true;
+    }
+    this.syncPoolWithBridgeStreams();
+  }
+
+  public clearVisionImage(): void {
+    this.visionStage.clear();
+    this.syncPoolWithBridgeStreams();
+  }
+
   private syncPoolWithBridgeStreams(): void {
+    const visStreams = this.visionStage ? this.visionStage.getParticleStreams() : [];
     const combined = this.isCollapsed
       ? [...this.activeStreamsCache, ...this.buildBridgeStreams()]
-      : [...this.activeStreamsCache];
+      : [...this.activeStreamsCache, ...visStreams];
     this.particlePool.setStreams(combined, this.activeParticleMode);
   }
 
@@ -3845,6 +3873,9 @@ export class NeuroScene {
     const activeStage = step.micro_stages[clampedStage];
     this.activeStageKind = activeStage.kind;
     this.activeStageLayer = activeStage.layer_idx;
+    if (step.vision) {
+      this.visionStage.updateStepFocus(step.vision);
+    }
 
     this.clearGroupDeep(this.dynamicLinesGroup);
     this.clearGroupDeep(this.memoryLinesGroup);
@@ -4832,6 +4863,9 @@ export class NeuroScene {
     updateFlowGroup(this.ragFlowLines, this.ragFlowGroup, this.vis.rag, towerActiveFade);
     updateFlowGroup(this.summitFlowLines, this.summitFlowGroup, this.vis.summit, summitFade);
     updateFlowGroup(this.loopFlowLines, this.loopFlowGroup, this.vis.loopCore, towerActiveFade);
+
+    // 8c. Update 3D Vision Encoder & Multimodal Projector stage
+    this.visionStage.update(dt, t, this.phase, this.layerY, this.lastActiveTokenPos, collapseDetailFade);
 
     // 9. Ambient dust softly breathes in as scene awakens
     if (this.dustMaterial) {

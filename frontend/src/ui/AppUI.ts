@@ -1,4 +1,5 @@
 import {
+  analyzeVisionImage,
   fetchModelInfo,
   fetchTokenize,
   postLoadUltraCheckpoint,
@@ -10,6 +11,7 @@ import {
   TrainSocket,
 } from '../api';
 import { getThermalHex, NeuroScene } from '../scene/NeuroScene';
+import { CodeStudioPanel } from './CodeStudioPanel';
 import { ModelBrowserModal } from './ModelBrowserModal';
 import type {
   FaultConfig,
@@ -20,11 +22,13 @@ import type {
   ModelInfoResponse,
   ModelsLibraryResponse,
   SamplingInfo,
+  SandboxRuntime,
   SceneVisibilityConfig,
   TrainStepRecord,
+  VisionInitInfo,
 } from '../types';
 
-type UIMode = 'inference' | 'faults' | 'training';
+type UIMode = 'inference' | 'faults' | 'training' | 'code';
 
 function getSlowMoSubDescription(stage: MicroStage, subPhase: number): string {
   const phaseIdx = subPhase < 0.34 ? 0 : subPhase < 0.68 ? 1 : 2;
@@ -225,9 +229,23 @@ export class AppUI {
   private followLiveStream = true;
   private genAbortCtrl: AbortController | null = null;
 
+  // Vision & Multimodal Image Analysis state
+  private pendingImageDataUrl: string | null = null;
+  private pendingVisionInfo: VisionInitInfo | null = null;
+  private activeVisionInfo: VisionInitInfo | null = null;
+  private isAnalyzingImage = false;
+
+  // Coding Studio & Execution Sandbox state
+  private codeStudio!: CodeStudioPanel;
+  private codeStudioHostEl!: HTMLElement;
+  private attachCodeContext = true;
+  private autoApplyNextCodeReply = false;
+  private chatCodeBlocks: Array<{ code: string; lang: string }> = [];
+
   // Synchronized Antigravity-style Chat History
   private chatHistory: Array<{
     prompt: string;
+    imageDataUrl?: string | null;
     tokens: string[];
     fullAnswer: string;
     isFault: boolean;
@@ -263,6 +281,7 @@ export class AppUI {
       <section class="bottom-dock" id="bottom-dock">
         <div id="bottom-timeline-zone"></div>
       </section>
+      <section class="code-studio-host" id="code-studio-host" aria-hidden="true"></section>
       <div class="slider-hover-card" id="slider-hover-card" aria-hidden="true"></div>
     `;
 
@@ -274,7 +293,21 @@ export class AppUI {
     this.inspectorBodyEl = document.getElementById('inspector-scroll-body')!;
     this.inspectorExpandBtnEl = document.getElementById('btn-expand-inspector') as HTMLButtonElement;
     this.bottomTimelineEl = document.getElementById('bottom-timeline-zone')!;
+    this.codeStudioHostEl = document.getElementById('code-studio-host')!;
     this.sliderCardEl = document.getElementById('slider-hover-card') as HTMLDivElement;
+
+    this.codeStudio = new CodeStudioPanel(this.codeStudioHostEl, {
+      onRequestFixWithLLM: (code, filename, runtime, errorLog) => {
+        this.autoApplyNextCodeReply = true;
+        const fixPrompt =
+          `Исправь ошибку в файле \`${filename}\` (${runtime}). Верни полный исправленный код в одном блоке \`\`\`${runtime === 'web' ? 'html' : runtime}\`\`\`.\n\nОшибка:\n${errorLog.slice(0, 1200)}\n\nТекущий код:\n\`\`\`${runtime === 'web' ? 'html' : runtime}\n${code.slice(0, 5000)}\n\`\`\``;
+        this.runPrompt(fixPrompt);
+      },
+      onActiveFileChanged: () => {
+        if (this.mode === 'code') this.renderLeftPanel();
+      },
+    });
+
     this.setupInspectorControls();
     this.setupSliderHoverCardEvents();
 
@@ -402,6 +435,12 @@ export class AppUI {
     if (this.leftPanelEl) {
       this.leftPanelWidth = this.clampLeftPanelWidth(this.leftPanelWidth);
       this.leftPanelEl.style.setProperty('--left-panel-w', `${this.leftPanelWidth}px`);
+      this.root.style.setProperty('--left-panel-w', `${this.leftPanelWidth}px`);
+    }
+    const isCode = this.mode === 'code';
+    this.root.classList.toggle('mode-code', isCode);
+    if (this.codeStudioHostEl) {
+      this.codeStudioHostEl.setAttribute('aria-hidden', isCode ? 'false' : 'true');
     }
     if (!this.rightPanelEl) return;
     this.inspectorWidth = this.clampInspectorWidth(this.inspectorWidth);
@@ -768,9 +807,76 @@ export class AppUI {
     this.renderInspector();
   }
 
+  private clearPendingImage(clear3D = true): void {
+    this.pendingImageDataUrl = null;
+    this.pendingVisionInfo = null;
+    this.isAnalyzingImage = false;
+    if (clear3D) {
+      this.activeVisionInfo = null;
+      this.scene.clearVisionImage();
+    }
+    this.renderLeftPanel();
+    this.renderInspector();
+  }
+
+  private async attachImageFile(file: File): Promise<void> {
+    if (!file || !file.type.startsWith('image/')) return;
+    const dataUrl = await new Promise<string>((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onload = () => resolve(String(reader.result || ''));
+      reader.onerror = () => reject(reader.error);
+      reader.readAsDataURL(file);
+    });
+    if (!dataUrl) return;
+    this.pendingImageDataUrl = dataUrl;
+    this.isAnalyzingImage = true;
+    this.renderLeftPanel();
+    try {
+      const vInfo = await analyzeVisionImage(dataUrl);
+      this.pendingVisionInfo = vInfo;
+      this.activeVisionInfo = vInfo;
+      if (this.mode === 'code' || this.mode === 'training') {
+        this.mode = 'inference';
+        this.applyInspectorLayout();
+        this.renderTopBar();
+      }
+      this.scene.setVisionImage(vInfo);
+      this.inspected = {
+        kind: 'vision',
+        label: `Vision Encoder (${vInfo.grid_cols}×${vInfo.grid_rows} ViT · ${vInfo.vision_tokens_count} ток.)`,
+      };
+      this.userPinnedInspector = true;
+    } catch (err) {
+      this.statusNotice = `Ошибка анализа изображения: ${String(err)}`;
+    } finally {
+      this.isAnalyzingImage = false;
+      this.renderLeftPanel();
+      this.renderInspector();
+    }
+  }
+
+  private extractFirstCodeBlock(md: string): { code: string; lang: string } | null {
+    const m = /```([a-zA-Z0-9_+-]*)\n([\s\S]*?)```/m.exec(md);
+    if (!m) return null;
+    const code = m[2].trim();
+    if (!code) return null;
+    return { lang: (m[1] || '').trim().toLowerCase(), code };
+  }
+
+  private async openCodeInSandbox(code: string, lang: string, autoRun = true): Promise<void> {
+    this.mode = 'code';
+    this.applyInspectorLayout();
+    this.renderTopBar();
+    this.renderLeftPanel();
+    await this.codeStudio.loadCodeFromChat(code, lang, autoRun);
+  }
+
   private async runPrompt(prompt: string, isRerun = false): Promise<void> {
     const cleanPrompt = prompt.trim();
-    if (!cleanPrompt) return;
+    const attachedImg = this.pendingImageDataUrl;
+    const attachedVis = this.pendingVisionInfo;
+    if (!cleanPrompt && !attachedImg) return;
+    const effectivePrompt = cleanPrompt || 'Подробно проанализируй и опиши это изображение.';
 
     if (this.info.active_profile === 'unloaded' || this.info.model_config.unloaded) {
       this.statusNotice = 'Модель выгружена — выберите модель в верхнем меню или в «Модели».';
@@ -807,17 +913,25 @@ export class AppUI {
       this.liveTokTimer = null;
     }
 
-    this.lastSubmittedPrompt = cleanPrompt;
+    this.lastSubmittedPrompt = effectivePrompt;
     this.promptText = '';
+    this.pendingImageDataUrl = null;
+    this.pendingVisionInfo = null;
+    if (attachedVis) {
+      this.activeVisionInfo = attachedVis;
+      this.scene.setVisionImage(attachedVis);
+    }
     this.isTypingDraft = false;
     this.isGenerating = true;
     this.followLiveStream = true;
     this.userPinnedInspector = false;
     this.samplingDirty = false;
     this.livePreviewSampling = null;
-    this.inspected = { kind: 'tokenizer', label: 'Токенизация и проход промпта' };
+    this.inspected = attachedImg
+      ? { kind: 'vision', label: 'Vision Encoder (ViT + mmproj)' }
+      : { kind: 'tokenizer', label: 'Токенизация и проход промпта' };
     this.scene.clearSelection(false);
-    this.scene.setPromptInputText(cleanPrompt, true);
+    this.scene.setPromptInputText(effectivePrompt, true);
     this.scene.setGeneratingState(true, () => this.stopGeneration());
 
     const activeFault: FaultConfig =
@@ -829,7 +943,8 @@ export class AppUI {
 
     // Instant 0ms feedback in Chat, 3D Summit Platform, 3D Memory Stack, and 3D Tower!
     const liveTurn = {
-      prompt: cleanPrompt,
+      prompt: effectivePrompt,
+      imageDataUrl: attachedImg,
       tokens: [] as string[],
       fullAnswer: '',
       isFault,
@@ -842,7 +957,7 @@ export class AppUI {
 
     this.scene.renderStaticMemoryStack(completedPrior, this.memoryEnabled);
     this.scene.beginPrefillPhase(
-      this.trace?.tokenization && this.trace.tokenization.prompt === cleanPrompt
+      this.trace?.tokenization && this.trace.tokenization.prompt === effectivePrompt
         ? this.trace.tokenization
         : undefined,
     );
@@ -851,7 +966,7 @@ export class AppUI {
       activeStepIdx: 0,
       fullAnswer: '',
       isFault,
-      visible: this.mode !== 'training',
+      visible: this.mode !== 'training' && this.mode !== 'code',
       isStreaming: true,
     });
     this.renderTopBar();
@@ -859,18 +974,38 @@ export class AppUI {
     this.renderBottomDock();
     this.renderInspector();
 
+    let effSystemPrompt = this.systemPromptText.trim() || null;
+    let effMaxTokens = this.maxNewTokens;
+    if (this.mode === 'code') {
+      const ctx = this.attachCodeContext ? this.codeStudio.getActiveContext() : null;
+      const codeSys = [
+        'Ты — опытный инженер-программист в среде DK NEURO Coding Sandbox.',
+        'Пиши чистый, полностью самодостаточный, запускаемый код без пропусков.',
+        'Всегда оборачивай код в один fenced-блок с языком (```python, ```html, ```js, ```rust).',
+        'Для 3D-сцен используй HTML + Three.js ES modules: `import * as THREE from \'three\'; import { OrbitControls } from \'three/addons/controls/OrbitControls.js\';` (работает офлайн через локальный importmap).',
+        'Для Python графиков используй matplotlib (`plt.show()` автоматически сохраняет PNG-график в панель превью).',
+        'Для Rust пиши самодостаточный файл с `fn main()` без внешних крейтов (только std).',
+      ].join(' ');
+      const ctxBlock = ctx
+        ? `\n\nТекущий открытый файл в песочнице (${ctx.filename}, ${ctx.runtime}):\n\`\`\`${ctx.runtime === 'web' ? 'html' : ctx.runtime}\n${ctx.code.slice(0, 3500)}\n\`\`\``
+        : '';
+      effSystemPrompt = (effSystemPrompt ? `${effSystemPrompt}\n\n` : '') + codeSys + ctxBlock;
+      effMaxTokens = Math.max(this.maxNewTokens, 1024);
+    }
+
     try {
       await streamGenerateTrace(
         {
-          prompt: cleanPrompt,
-          max_new_tokens: this.maxNewTokens,
+          prompt: effectivePrompt,
+          max_new_tokens: effMaxTokens,
           temperature: this.temperature,
           top_k: this.topK,
           top_p: this.topP,
           min_p: this.minP,
           repetition_penalty: this.repPenalty,
-          system_prompt: this.systemPromptText.trim() || null,
+          system_prompt: effSystemPrompt,
           rag_context: this.ragContextText.trim() || null,
+          images: attachedImg ? [attachedImg] : [],
           fault: activeFault,
           history: historyPayload,
         },
@@ -881,6 +1016,7 @@ export class AppUI {
               prompt: evt.prompt,
               answer: '',
               tokenization: evt.tokenization,
+              vision_init: evt.vision_init ?? null,
               generated_token_ids: [],
               generated_tokens: [],
               steps: [],
@@ -888,6 +1024,10 @@ export class AppUI {
               healthy_comparison: null,
               model_params: evt.model_params,
             };
+            if (evt.vision_init) {
+              this.activeVisionInfo = evt.vision_init;
+              this.scene.setVisionImage(evt.vision_init);
+            }
             this.scene.renderLiveTokenPreview(evt.tokenization, false);
             this.renderBottomDock();
           },
@@ -936,6 +1076,14 @@ export class AppUI {
             this.renderLeftPanel();
             this.renderBottomDock();
             this.renderInspector();
+            if (this.mode === 'code') {
+              const blk = this.extractFirstCodeBlock(evt.answer);
+              if (blk) {
+                const autoRun = this.autoApplyNextCodeReply;
+                this.autoApplyNextCodeReply = false;
+                this.codeStudio.loadCodeFromChat(blk.code, blk.lang, autoRun || true);
+              }
+            }
           },
         },
         abortCtrl.signal,
@@ -1291,6 +1439,9 @@ export class AppUI {
         <button class="mode-tab ${this.mode === 'inference' ? 'active' : ''}" data-mode="inference">
           Инференс и Токены
         </button>
+        <button class="mode-tab ${this.mode === 'code' ? 'active-code' : ''}" data-mode="code">
+          Код · Песочница
+        </button>
         <button class="mode-tab ${this.mode === 'faults' ? 'active-fault' : ''}" data-mode="faults">
           Лаборатория Поломок
         </button>
@@ -1339,7 +1490,17 @@ export class AppUI {
         const nextMode = btn.dataset.mode as UIMode;
         if (nextMode === this.mode) return;
         this.mode = nextMode;
-        if (this.mode === 'faults' && this.fault.mode === 'none') {
+        this.applyInspectorLayout();
+        if (this.mode === 'code') {
+          this.codeStudio.ensureInitialized('python');
+          this.scene.update3DAnswerReadout({
+            tokens: [],
+            activeStepIdx: 0,
+            fullAnswer: '',
+            isFault: false,
+            visible: false,
+          });
+        } else if (this.mode === 'faults' && this.fault.mode === 'none') {
           this.fault.mode = 'false_refusal';
         }
         if (this.mode === 'training') {
@@ -1630,17 +1791,81 @@ export class AppUI {
     });
   }
 
+  private formatChatAnswerHtml(rawText: string): string {
+    const parts: string[] = [];
+    const fenceRe = /```([a-zA-Z0-9_+-]*)\n([\s\S]*?)```/g;
+    let lastIdx = 0;
+    let m: RegExpExecArray | null;
+    while ((m = fenceRe.exec(rawText)) !== null) {
+      if (m.index > lastIdx) {
+        parts.push(`<span>${this.escapeHtml(rawText.slice(lastIdx, m.index))}</span>`);
+      }
+      const lang = (m[1] || 'code').trim().toLowerCase();
+      const code = m[2].replace(/\n$/, '');
+      const bIdx = this.chatCodeBlocks.length;
+      this.chatCodeBlocks.push({ code, lang });
+      parts.push(`
+        <div class="chat-code-card">
+          <div class="chat-code-head">
+            <span class="chat-code-lang">${this.escapeHtml(lang || 'code')}</span>
+            <div class="chat-code-btns">
+              <button class="chat-code-btn run" data-run-code-idx="${bIdx}" title="Открыть и запустить в Кодинг-песочнице">▶ В песочницу</button>
+              <button class="chat-code-btn" data-copy-code-idx="${bIdx}">Копировать</button>
+            </div>
+          </div>
+          <pre class="chat-code-pre"><code>${this.escapeHtml(code)}</code></pre>
+        </div>
+      `);
+      lastIdx = m.index + m[0].length;
+    }
+    if (lastIdx < rawText.length) {
+      parts.push(`<span>${this.escapeHtml(rawText.slice(lastIdx))}</span>`);
+    }
+    return parts.join('');
+  }
+
+  private bindChatCodeButtons(): void {
+    const box = document.getElementById('ag-chat-messages');
+    if (!box) return;
+    box.querySelectorAll<HTMLButtonElement>('[data-run-code-idx]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const idx = parseInt(btn.dataset.runCodeIdx || '-1', 10);
+        const rec = this.chatCodeBlocks[idx];
+        if (rec) this.openCodeInSandbox(rec.code, rec.lang, true);
+      });
+    });
+    box.querySelectorAll<HTMLButtonElement>('[data-copy-code-idx]').forEach((btn) => {
+      btn.addEventListener('click', async () => {
+        const idx = parseInt(btn.dataset.copyCodeIdx || '-1', 10);
+        const rec = this.chatCodeBlocks[idx];
+        if (rec) {
+          await navigator.clipboard.writeText(rec.code).catch(() => {});
+          btn.textContent = 'Скопировано';
+          window.setTimeout(() => {
+            btn.textContent = 'Копировать';
+          }, 1200);
+        }
+      });
+    });
+  }
+
   private buildChatTurnsHtml(): string {
+    this.chatCodeBlocks = [];
     const items = this.chatHistory.map((turn, idx) => {
       const isLatest = idx === this.chatHistory.length - 1 && !this.isTypingDraft;
       let botBody = '';
       if (turn.isStreaming) {
         if (!turn.fullAnswer) {
-          botBody = `<span style="color:#7dd3fc;">⚡ Синтез в 48 слоях (128 экспертов)...</span><span class="live-caret">▍</span>`;
+          botBody = `<span style="color:#7dd3fc;">⚡ Синтез ответа${turn.imageDataUrl ? ' (Vision + LLM)' : ''}...</span><span class="live-caret">▍</span>`;
         } else {
           botBody = `<span>${this.escapeHtml(turn.fullAnswer)}</span><span class="live-caret">▍</span>`;
         }
-      } else if (isLatest && this.trace?.steps[this.currentStepIdx]?.partial_answer !== undefined) {
+      } else if (
+        this.mode !== 'code' &&
+        isLatest &&
+        this.trace?.steps[this.currentStepIdx]?.partial_answer !== undefined &&
+        !turn.fullAnswer.includes('```')
+      ) {
         const revealed = this.trace.steps[this.currentStepIdx].partial_answer || '';
         const pending = turn.fullAnswer.startsWith(revealed)
           ? turn.fullAnswer.slice(revealed.length)
@@ -1649,13 +1874,17 @@ export class AppUI {
           pending ? `<span class="scene-answer-pending">${this.escapeHtml(pending)}</span>` : ''
         }`;
       } else {
-        botBody = this.escapeHtml(turn.fullAnswer || '…');
+        botBody = this.formatChatAnswerHtml(turn.fullAnswer || '…');
       }
+
+      const imgThumbHtml = turn.imageDataUrl
+        ? `<div class="ag-user-img-wrap"><img src="${turn.imageDataUrl}" class="ag-user-img-thumb" alt="Изображение" /></div>`
+        : '';
 
       return `
         <div class="ag-turn">
-          <div class="ag-role user"><span>Вы</span></div>
-          <div class="ag-user-msg">${this.escapeHtml(turn.prompt)}</div>
+          <div class="ag-role user"><span>Вы${turn.imageDataUrl ? ' · 🖼 Vision' : ''}</span></div>
+          <div class="ag-user-msg">${imgThumbHtml}${this.escapeHtml(turn.prompt)}</div>
           <div class="ag-role assistant ${turn.isFault ? 'fault' : ''}">
             <span>DK NEURO</span>
             ${turn.faultName ? `<span>⚡ ${this.escapeHtml(turn.faultName)}</span>` : ''}
@@ -1673,7 +1902,11 @@ export class AppUI {
     if (items.length === 0 && !this.isTypingDraft) {
       return `
         <div style="font-size:11.5px;line-height:1.55;color:#94a3b8;padding:6px 2px;">
-          Диалог пуст. Напишите первое сообщение (например, представьтесь или задайте тему), а затем задайте уточняющий вопрос — слева в 3D появится стек памяти <strong style="color:#6ee7b7;">KV-Cache</strong> с лучами внимания к прошлым репликам.
+          ${
+            this.mode === 'code'
+              ? 'Опишите программу на <strong style="color:#7dd3fc;">Python</strong>, <strong style="color:#6ee7b7;">HTML / Three.js</strong>, <strong style="color:#fcd34d;">Node.js</strong> или <strong style="color:#fb923c;">Rust</strong> — код автоматически откроется и запустится в изолированной песочнице справа.'
+              : 'Напишите запрос или перетащите сюда картинку (<code>Cmd+V</code> / 🖼) — в 3D появится разбор на ViT-патчи, проектор и стек <strong style="color:#6ee7b7;">KV-Cache</strong>.'
+          }
         </div>
       `;
     }
@@ -1694,6 +1927,7 @@ export class AppUI {
     const box = document.getElementById('ag-chat-messages');
     if (!box) return;
     box.innerHTML = this.buildChatTurnsHtml();
+    this.bindChatCodeButtons();
     box.scrollTop = box.scrollHeight;
   }
 
@@ -1706,7 +1940,26 @@ export class AppUI {
     const maxLayerIdx = Math.max(0, (this.info.model_config.n_layers || 4) - 1);
     let controlsHtml = '';
 
-    if (this.mode === 'inference') {
+    if (this.mode === 'code') {
+      const ctx = this.codeStudio?.getActiveContext();
+      controlsHtml = `
+        <div class="hud-block">
+          <div class="hud-label">
+            <span>Кодинг-песочница</span>
+            <span style="font-family:var(--font-mono);color:#7dd3fc;">${ctx ? this.escapeHtml(ctx.filename) : 'sandbox'}</span>
+          </div>
+          <label class="cs-ctx-toggle">
+            <input type="checkbox" id="chk-attach-code-ctx" ${this.attachCodeContext ? 'checked' : ''} />
+            <span>Передавать открытый файл в контекст LLM</span>
+          </label>
+          <div class="cs-quick-prompts">
+            <button class="vis-preset-btn" data-code-prompt="Напиши интерактивную 3D-сцену солнечной системы на Three.js (HTML + ES module import from 'three' и OrbitControls) со светящимся солнцем и орбитами планет.">Three.js 3D</button>
+            <button class="vis-preset-btn" data-code-prompt="Напиши Python-скрипт с numpy и matplotlib, который строит красивый фрактал Мандельброта в тёмной теме и показывает его через plt.show().">Python Фрактал</button>
+            <button class="vis-preset-btn" data-code-prompt="Напиши программу на Rust (только std), которая вычисляет первые 30 чисел Фибоначчи и замеряет время решета Эратосфена до 1_000_000.">Rust Бенчмарк</button>
+          </div>
+        </div>
+      `;
+    } else if (this.mode === 'inference') {
       const hasRag = this.ragContextText.trim().length > 0;
       const hasCustomSys = this.systemPromptText.trim().length > 0;
       const defSys =
@@ -1910,12 +2163,52 @@ export class AppUI {
         <div class="ag-chat-messages" id="ag-chat-messages">
           ${this.buildChatTurnsHtml()}
         </div>
+        ${
+          this.pendingImageDataUrl
+            ? `
+              <div class="ag-vision-preview" id="ag-vision-preview">
+                <img src="${this.pendingImageDataUrl}" class="ag-vision-thumb" alt="Прикреплённое изображение" />
+                <div class="ag-vision-meta">
+                  <div class="ag-vision-title">
+                    ${
+                      this.isAnalyzingImage
+                        ? 'Анализ ViT-патчей...'
+                        : this.pendingVisionInfo
+                          ? `${this.pendingVisionInfo.width}×${this.pendingVisionInfo.height} · ${this.pendingVisionInfo.vision_tokens_count} Vision-ток.`
+                          : 'Изображение прикреплено'
+                    }
+                  </div>
+                  <div class="ag-vision-sub ${this.info.model_config.supports_vision ? 'ok' : 'warn'}">
+                    ${
+                      this.info.model_config.supports_vision
+                        ? `⚡ Native Vision (${this.escapeHtml(this.info.model_config.mmproj_name || 'mmproj')})`
+                        : 'Текстовая модель · переключитесь на Qwen4 GGUF для анализа пикселей'
+                    }
+                  </div>
+                </div>
+                <button class="ag-vision-clear" id="btn-clear-vision-img" title="Убрать изображение">×</button>
+              </div>
+            `
+            : ''
+        }
         <div class="ag-chat-composer">
+          <input type="file" id="ag-img-file-input" accept="image/*" style="display:none;" />
+          <button
+            class="ag-chat-attach-btn ${this.pendingImageDataUrl ? 'has-img' : ''}"
+            id="ag-chat-attach-img"
+            title="Прикрепить изображение для анализа в 3D (также работает Drag&Drop и Cmd+V)"
+          >
+            <svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.4" aria-hidden="true">
+              <rect x="1.8" y="2.6" width="12.4" height="10.8" rx="1.8" />
+              <circle cx="5.5" cy="6.2" r="1.2" fill="currentColor" stroke="none" />
+              <path d="M2.6 11.4l3.2-3.1 2.4 2.2 2.2-2.1 3 3" stroke-linecap="round" stroke-linejoin="round" />
+            </svg>
+          </button>
           <textarea
             class="ag-chat-input ag-chat-textarea"
             id="ag-chat-inp"
             rows="1"
-            placeholder="Запрос (Enter — отправить, Shift+Enter — перенос)..."
+            placeholder="${this.pendingImageDataUrl ? 'Спросите про изображение (Enter — отправить)...' : 'Запрос, фото (Cmd+V) или код (Enter — отправить)...'}"
           >${this.escapeHtml(this.promptText)}</textarea>
           <button class="btn-primary ag-chat-send-btn" id="ag-chat-send" style="${this.isGenerating ? 'border-color:#fbbf24;color:#fef08a;' : ''}">${this.isGenerating ? '■' : '↵'}</button>
         </div>
@@ -1923,11 +2216,66 @@ export class AppUI {
       ${controlsHtml}
     `;
 
+    this.bindChatCodeButtons();
     const msgBox = document.getElementById('ag-chat-messages');
     if (msgBox) msgBox.scrollTop = msgBox.scrollHeight;
 
+    const imgFileInp = document.getElementById('ag-img-file-input') as HTMLInputElement | null;
+    document.getElementById('ag-chat-attach-img')?.addEventListener('click', () => {
+      imgFileInp?.click();
+    });
+    imgFileInp?.addEventListener('change', () => {
+      const f = imgFileInp.files?.[0];
+      if (f) this.attachImageFile(f);
+    });
+    document.getElementById('btn-clear-vision-img')?.addEventListener('click', () => {
+      this.clearPendingImage(true);
+    });
+
+    const chatShell = this.leftBodyEl.querySelector('.ag-chat-shell') as HTMLElement | null;
+    chatShell?.addEventListener('dragover', (e) => {
+      e.preventDefault();
+      chatShell.classList.add('drag-over');
+    });
+    chatShell?.addEventListener('dragleave', () => {
+      chatShell.classList.remove('drag-over');
+    });
+    chatShell?.addEventListener('drop', (e) => {
+      e.preventDefault();
+      chatShell.classList.remove('drag-over');
+      const f = e.dataTransfer?.files?.[0];
+      if (f && f.type.startsWith('image/')) {
+        this.attachImageFile(f);
+      }
+    });
+
+    const chkCodeCtx = document.getElementById('chk-attach-code-ctx') as HTMLInputElement | null;
+    chkCodeCtx?.addEventListener('change', () => {
+      this.attachCodeContext = chkCodeCtx.checked;
+    });
+    this.leftBodyEl.querySelectorAll<HTMLButtonElement>('[data-code-prompt]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const p = btn.dataset.codePrompt || '';
+        if (p) this.runPrompt(p);
+      });
+    });
+
     const sideInp = document.getElementById('ag-chat-inp') as HTMLTextAreaElement | null;
     this.autoResizeChatInput(sideInp);
+    sideInp?.addEventListener('paste', (e) => {
+      const items = e.clipboardData?.items;
+      if (!items) return;
+      for (const it of Array.from(items)) {
+        if (it.type.startsWith('image/')) {
+          const f = it.getAsFile();
+          if (f) {
+            e.preventDefault();
+            this.attachImageFile(f);
+            break;
+          }
+        }
+      }
+    });
     sideInp?.addEventListener('input', () => {
       this.autoResizeChatInput(sideInp);
       this.handleLivePromptTyping(sideInp.value, 'sidebar');
@@ -1936,7 +2284,7 @@ export class AppUI {
       if (e.key === 'Enter' && !e.shiftKey) {
         e.preventDefault();
         const val = sideInp.value.trim();
-        if (val) this.runPrompt(val);
+        if (val || this.pendingImageDataUrl) this.runPrompt(val);
       }
     });
     document.getElementById('ag-chat-send')?.addEventListener('click', () => {
@@ -1944,8 +2292,8 @@ export class AppUI {
         this.stopGeneration();
         return;
       }
-      const val = sideInp?.value.trim();
-      if (val) this.runPrompt(val);
+      const val = sideInp?.value.trim() || '';
+      if (val || this.pendingImageDataUrl) this.runPrompt(val);
     });
 
     document.getElementById('btn-toggle-memory')?.addEventListener('click', () => {
@@ -2613,7 +2961,58 @@ export class AppUI {
 
     let liveHtml = '';
 
-    if (this.mode === 'training' && this.lastTrainRec) {
+    if (this.inspected.kind === 'vision') {
+      const vInfo = this.trace?.vision_init || this.activeVisionInfo || this.pendingVisionInfo;
+      const vStep = step?.vision;
+      if (vInfo) {
+        const pWeights = vStep?.patch_weights || [];
+        const cellsHtml = vInfo.patches
+          .map((p) => {
+            const w = pWeights.length > p.idx ? pWeights[p.idx] : p.saliency;
+            const alpha = (0.08 + w * 0.68).toFixed(2);
+            const col = w > 0.68 ? `rgba(251,191,36,${alpha})` : `rgba(56,189,248,${alpha})`;
+            return `<div class="vis-hm-cell" style="background:${col};" title="Патч (${p.col + 1},${p.row + 1}) · знач. ${Math.round(w * 100)}% · контур ${Math.round(p.edge * 100)}%"></div>`;
+          })
+          .join('');
+        const swatches = vInfo.dominant_colors
+          .map((hx) => `<span class="vis-swatch" style="background:${hx};" title="${hx}"></span>`)
+          .join('');
+        liveHtml = `
+          <div class="insp-section">
+            <div class="hud-label">
+              <span>Vision Encoder · ViT + Projector</span>
+              <span style="font-family:var(--font-mono);color:${vInfo.supports_vision ? '#6ee7b7' : '#fbbf24'};">${vInfo.supports_vision ? 'NATIVE mmproj' : 'PREVIEW'}</span>
+            </div>
+            <div class="vis-hm-stage">
+              <img src="${vInfo.preview_data_url}" class="vis-hm-img" alt="Vision input" />
+              <div class="vis-hm-grid" style="grid-template-columns:repeat(${vInfo.grid_cols},1fr);grid-template-rows:repeat(${vInfo.grid_rows},1fr);">
+                ${cellsHtml}
+              </div>
+            </div>
+            <div class="insp-stat-grid" style="margin-top:8px;">
+              <div class="insp-stat"><span>Кадр (выровн.)</span><strong>${vInfo.width}×${vInfo.height}</strong></div>
+              <div class="insp-stat"><span>ViT-токены (2×2)</span><strong>${vInfo.vision_tokens_count}</strong></div>
+              <div class="insp-stat"><span>Сетка патчей</span><strong>${vInfo.raw_patches[0]}×${vInfo.raw_patches[1]} (${vInfo.patch_size_px}px)</strong></div>
+              <div class="insp-stat"><span>Плотность краёв</span><strong>${Math.round(vInfo.mean_edge_density * 100)}%</strong></div>
+            </div>
+            <div style="display:flex;align-items:center;justify-content:space-between;margin-top:8px;font-size:11px;color:#94a3b8;">
+              <span>Палитра: <span class="vis-swatches">${swatches}</span></span>
+              ${vStep ? `<span style="font-family:var(--font-mono);color:#38bdf8;">Фокус: ${Math.round(vStep.vision_attention_share * 100)}%</span>` : ''}
+            </div>
+            <p class="insp-text" style="margin-top:8px;">
+              Изображение нарезается на патчи <strong>${vInfo.patch_size_px}×${vInfo.patch_size_px} px</strong>, сжимается пространственным объединением <strong>2×2</strong> в проекторе <code>${this.escapeHtml(vInfo.mmproj_name || 'mmproj')}</code> и подаётся в поток внимания рядом с текстовыми токенами.
+            </p>
+          </div>
+        `;
+      } else {
+        liveHtml = `
+          <div class="insp-section">
+            <div class="hud-label"><span>Анализатор изображений (Vision)</span></div>
+            <p class="insp-text">Прикрепите изображение кнопкой <strong>🖼</strong>, перетащите файл в чат или нажмите <strong>Cmd+V</strong> — слева в 3D появится пластина кадра, сетка ViT-патчей и поток визуальных токенов в проектор <code>mmproj</code>.</p>
+          </div>
+        `;
+      }
+    } else if (this.mode === 'training' && this.lastTrainRec) {
       const tr = this.lastTrainRec;
       const gradsHtml = tr.layer_grads
         .map((lg, idx) => {

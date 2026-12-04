@@ -1,6 +1,7 @@
 import {
   cancelModelDownload,
   deleteInstalledModel,
+  ensureModelMmproj,
   fetchModelsLibrary,
   inspectRemoteModel,
   searchRemoteModels,
@@ -768,6 +769,11 @@ export class ModelBrowserModal {
             <button class="mb-btn primary" id="mb-act-load" ${isSwitchingThis ? 'disabled' : ''}>
               ${isSwitchingThis ? 'Загрузка в GPU...' : 'Подключить в 3D'}
             </button>
+            ${
+              m.missing_mmproj
+                ? `<button class="mb-btn" id="mb-act-mmproj" title="Скачать Vision-проектор mmproj-BF16 (~903 МБ) в папку этой модели">+ Vision (mmproj)</button>`
+                : ''
+            }
             <button class="mb-btn subtle-danger" id="mb-act-delete" ${isSwitchingThis ? 'disabled' : ''}>
               Удалить веса (${(m.disk_used_gb || m.disk_gb).toFixed(1)} ГБ)
             </button>
@@ -897,6 +903,20 @@ export class ModelBrowserModal {
         this.switchingId = null;
         if (this.isOpen) this.renderDetailPane();
       }
+    });
+
+    document.getElementById('mb-act-mmproj')?.addEventListener('click', async () => {
+      this.dismissedJobs.delete(m.id);
+      this.actionFeedback = 'Запуск загрузки Vision-проектора mmproj...';
+      this.renderDetailPane();
+      const res = await ensureModelMmproj(m.id);
+      this.actionFeedback =
+        res.status === 'started'
+          ? `Скачивается ${res.mmproj || 'mmproj'}...`
+          : res.status === 'already_present'
+            ? 'Vision-проектор уже установлен.'
+            : `Статус: ${res.status}`;
+      await this.refreshLibrary(false);
     });
 
     document.getElementById('mb-act-delete')?.addEventListener('click', async () => {

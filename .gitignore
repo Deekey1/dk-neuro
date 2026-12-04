@@ -1,5 +1,6 @@
 # Model weights, checkpoints & downloaded Hugging Face / GitHub artifacts
 backend/checkpoints/
+backend/sandbox_workspaces/
 *.safetensors
 *.safetensors.index.json
 *.pt

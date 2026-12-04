@@ -23,6 +23,7 @@ from .gguf_engine import (
     _is_auxiliary_gguf,
     check_gguf_dir_complete,
     find_llama_server_binary,
+    find_mmproj_gguf,
     infer_gguf_quant_tag,
     read_local_gguf_specs,
 )
@@ -57,15 +58,16 @@ CURATED_MODELS: List[Dict[str, Any]] = [
         "top_k_experts": 8,
         "context_len": 1048576,
         "vocab_size": 248320,
-        "format": "GGUF · UD-Q4_K_XL",
-        "disk_gb": 36.24,
-        "ram_gb": 27.0,
+        "format": "GGUF · UD-Q4_K_XL + Vision",
+        "disk_gb": 37.14,
+        "ram_gb": 28.0,
         "est_tok_s_m4": 48.0,
         "license": "Apache 2.0",
         "languages": ["RU", "EN", "Multi", "Code"],
-        "tags": ["gguf", "moe", "qwen4", "engram", "1m-context", "flagship"],
-        "summary": "Флагманский гибрид Qwen4 (3:1 Gated DeltaNet + Sparse Attention, 256 экспертов Top-8, 35B MoE + 20B Engram таблица с CPU/mmap выгрузкой, контекст 1M). Работает через llama.cpp Metal GPU (~45–55 tok/s) с реальными Top-8 вероятностями и KV-Cache.",
-        "features_3d": ["GGUF Metal GPU", "Real Top-8 Logprobs", "256E Hybrid MoE", "Engram CPU/mmap", "GQA 8×", "RoPE 1M", "RAG & KV-Cache", "Fault Lab"],
+        "tags": ["gguf", "moe", "qwen4", "vision", "engram", "1m-context", "flagship"],
+        "supports_vision": True,
+        "summary": "Флагманский мультимодальный гибрид Qwen4 (3:1 Gated DeltaNet + Sparse Attention, 256 экспертов Top-8, 35B MoE + 20B Engram на CPU/mmap + Vision-проектор mmproj-BF16, контекст 1M). Работает на Apple Metal GPU (~48 tok/s).",
+        "features_3d": ["GGUF Metal GPU", "Vision ViT + mmproj", "Real Top-8 Logprobs", "256E Hybrid MoE", "Engram CPU/mmap", "GQA 8×", "RoPE 1M", "RAG & KV-Cache"],
     },
     {
         "id": "qwen3-30b-a3b",
@@ -741,6 +743,13 @@ class ModelLibraryManager:
             item["active"] = is_active
             item["local_path"] = str(ldir)
             item["disk_used_gb"] = actual_gb
+            if ready and (item.get("engine_type") == "gguf" or check_gguf_dir_complete(ldir)):
+                mmp = find_mmproj_gguf(ldir)
+                item["has_mmproj"] = mmp is not None
+                item["mmproj_filename"] = mmp.name if mmp else None
+                item["supports_vision"] = mmp is not None
+                if item.get("supports_vision") is False and "vision" in (item.get("tags") or []):
+                    item["missing_mmproj"] = True
             item["fit"] = self._compute_fit(ram_est, hw)
             item["download"] = job
             item["hf_url"] = (
@@ -935,6 +944,35 @@ class ModelLibraryManager:
             return self._inspect_github(repo_id, token=token)
         return self._inspect_hf(repo_id, token=token, quant=quant)
 
+    def _find_best_hf_mmproj(
+        self,
+        repo_id: str,
+        siblings: List[Dict[str, Any]],
+    ) -> Optional[Dict[str, Any]]:
+        """Finds the best multimodal vision projector (mmproj-BF16 / F16 / Q8_0) in a HF GGUF repo."""
+        cands: List[Dict[str, Any]] = []
+        for s in siblings:
+            fn = str(s.get("rfilename") or "")
+            low = fn.lower()
+            if not low.endswith(".gguf") or "mmproj" not in Path(low).name:
+                continue
+            sz = int(s.get("size") or (s.get("lfs") or {}).get("size") or 0)
+            cands.append({
+                "filename": Path(fn).name,
+                "remote_path": fn,
+                "size_bytes": sz,
+                "size_mb": round(sz / (1024 * 1024), 2),
+                "url": f"https://huggingface.co/{repo_id}/resolve/main/{urllib.parse.quote(fn, safe='/')}",
+            })
+        if not cands:
+            return None
+        for pref in ("bf16", "f16", "fp16", "q8_0"):
+            for c in cands:
+                if pref in c["filename"].lower():
+                    return c
+        cands.sort(key=lambda x: x["size_bytes"])
+        return cands[0]
+
     def _group_hf_gguf_quants(
         self,
         repo_id: str,
@@ -944,6 +982,7 @@ class ModelLibraryManager:
         """Groups top-level and subfolder .gguf shards by quantization variant (e.g. UD-Q4_K_XL, Q4_K_M)."""
         groups: Dict[str, List[Dict[str, Any]]] = {}
         is_qwen4 = "qwen4" in repo_id.lower()
+        mmproj_file = self._find_best_hf_mmproj(repo_id, siblings)
         for s in siblings:
             fn = str(s.get("rfilename") or "")
             if not fn.lower().endswith(".gguf"):
@@ -983,18 +1022,27 @@ class ModelLibraryManager:
         out: List[Dict[str, Any]] = []
         for q_key, flist in groups.items():
             flist.sort(key=lambda x: x["filename"])
-            tot_b = sum(f["size_bytes"] for f in flist)
+            # Automatically include mmproj vision projector for multimodal GGUF repos
+            full_flist = list(flist)
+            mm_bytes = 0
+            if mmproj_file is not None:
+                full_flist.append(dict(mmproj_file))
+                mm_bytes = int(mmproj_file["size_bytes"] or 0)
+            tot_b = sum(f["size_bytes"] for f in full_flist)
             disk_gb = round(tot_b / 1e9, 2)
-            # For Qwen4 split GGUFs (shard 2 is Engram CPU/mmap table), GPU VRAM primarily holds shard 1
+            # For Qwen4 split GGUFs (shard 2 is Engram CPU/mmap table), GPU VRAM primarily holds shard 1 + mmproj
             if is_qwen4 and len(flist) >= 2:
-                shard1_gb = flist[0]["size_bytes"] / 1e9
+                shard1_gb = (flist[0]["size_bytes"] + mm_bytes) / 1e9
                 ram_gb = round(shard1_gb * 1.08 + 1.5, 1)
             else:
                 ram_gb = round(max(0.5, disk_gb * 1.12), 1)
             out.append({
                 "quant": q_key,
-                "files": flist,
-                "files_count": len(flist),
+                "files": full_flist,
+                "files_count": len(full_flist),
+                "has_vision": mmproj_file is not None,
+                "mmproj_filename": mmproj_file["filename"] if mmproj_file else None,
+                "mmproj_mb": mmproj_file["size_mb"] if mmproj_file else 0.0,
                 "disk_gb": disk_gb,
                 "ram_gb": ram_gb,
                 "fit": self._compute_fit(ram_gb, hw),
@@ -1143,8 +1191,13 @@ class ModelLibraryManager:
 
             has_llama_srv = bool(find_llama_server_binary())
             compatible = has_llama_srv and not (gated and not eff_tok)
+            vis_note = (
+                f" + Vision ({sel_group['mmproj_filename']}, {sel_group['mmproj_mb']:.0f} МБ — скачается автоматически)"
+                if sel_group.get("has_vision")
+                else ""
+            )
             compat_note = (
-                f"GGUF · {sel_quant} (llama.cpp Metal GPU) — быстрая генерация, реальная BPE-токенизация, реальные Top-8 вероятности и KV-Cache (без внутренних тензоров слоёв)"
+                f"GGUF · {sel_quant}{vis_note} (llama.cpp Metal GPU) — быстрая генерация, реальные Top-8 вероятности и KV-Cache"
                 if compatible
                 else (
                     "Требуется доступ / HF Token (gated-репозиторий)"
@@ -1184,6 +1237,8 @@ class ModelLibraryManager:
                 "compatible": compatible,
                 "compat_note": compat_note,
                 "is_gguf": True,
+                "has_vision": bool(sel_group.get("has_vision")),
+                "mmproj_filename": sel_group.get("mmproj_filename"),
                 "selected_quant": sel_quant,
                 "gguf_quants": [
                     {
@@ -1514,6 +1569,68 @@ class ModelLibraryManager:
         )
         t.start()
         return {"status": "started", "job": dict(job)}
+
+    def ensure_mmproj_download(self, model_id: str, token: Optional[str] = None) -> Dict[str, Any]:
+        """Downloads missing mmproj-*.gguf into an already installed GGUF model directory."""
+        entry = self.resolve_entry(model_id)
+        if not entry:
+            return {"status": "not_found", "model_id": model_id}
+        ldir = self.checkpoint_dir / entry["local_dir"]
+        if not ldir.exists():
+            return {"status": "not_installed", "model_id": model_id}
+        existing = find_mmproj_gguf(ldir)
+        if existing is not None:
+            return {"status": "already_present", "model_id": entry["id"], "mmproj": existing.name}
+        repo_id = entry.get("repo_id") or ""
+        if "/" not in repo_id:
+            return {"status": "no_repo", "model_id": entry["id"]}
+        hdrs: Dict[str, str] = {}
+        eff_tok = (token or os.environ.get("HF_TOKEN") or "").strip()
+        if eff_tok:
+            hdrs["Authorization"] = f"Bearer {eff_tok}"
+        meta = _http_json(f"https://huggingface.co/api/models/{repo_id}?blobs=true", headers=hdrs, timeout=12)
+        mmproj = self._find_best_hf_mmproj(repo_id, meta.get("siblings") or [])
+        if mmproj is None:
+            return {"status": "no_mmproj_in_repo", "model_id": entry["id"]}
+
+        mid = entry["id"]
+        with self._lock:
+            ex_job = self.download_jobs.get(mid)
+            if ex_job and ex_job.get("status") in ("queued", "downloading", "verifying"):
+                return {"status": "already_downloading", "job": dict(ex_job)}
+            cancel_evt = threading.Event()
+            self._cancel_events[mid] = cancel_evt
+            sz = int(mmproj.get("size_bytes") or 0)
+            job = {
+                "model_id": mid,
+                "name": f"{entry['name']} · Vision mmproj",
+                "source": "hf",
+                "repo_id": repo_id,
+                "status": "queued",
+                "bytes_done": 0,
+                "bytes_total": sz,
+                "gb_done": 0.0,
+                "gb_total": round(sz / 1e9, 2),
+                "pct": 0,
+                "speed_mbps": 0.0,
+                "eta_sec": None,
+                "current_file": mmproj["filename"],
+                "files_done": 0,
+                "files_total": 1,
+                "error": None,
+                "started_at": time.time(),
+            }
+            self.download_jobs[mid] = job
+
+        mm_entry = dict(entry)
+        mm_entry["_download_files"] = [mmproj]
+        t = threading.Thread(
+            target=self._run_download_worker,
+            args=(mid, mm_entry, token, cancel_evt),
+            daemon=True,
+        )
+        t.start()
+        return {"status": "started", "job": dict(job), "mmproj": mmproj["filename"]}
 
     def cancel_download(self, model_id: str) -> Dict[str, Any]:
         with self._lock:

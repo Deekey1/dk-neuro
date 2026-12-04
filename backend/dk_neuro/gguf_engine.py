@@ -21,6 +21,7 @@ from typing import Any, Dict, Iterator, List, Optional, Tuple
 
 from .config import FaultConfig
 from .qwen_moe_engine import SYSTEM_PROMPT
+from .vision_analyzer import analyze_image_b64, compute_step_vision_focus
 
 
 # ==============================================================================
@@ -64,6 +65,32 @@ def infer_gguf_quant_tag(name: str) -> str:
     if m:
         return m.group(1).upper()
     return "GGUF"
+
+
+def find_mmproj_gguf(model_dir: Path) -> Optional[Path]:
+    """Finds a multimodal vision projector (mmproj*.gguf) inside a GGUF model directory."""
+    if not model_dir.exists() or not model_dir.is_dir():
+        return None
+    found: List[Path] = []
+    for pat in ("*mmproj*.gguf", "*/*mmproj*.gguf"):
+        for f in sorted(model_dir.glob(pat)):
+            if not f.is_file():
+                continue
+            try:
+                if f.stat().st_size > 5 * 1024 * 1024:
+                    found.append(f)
+            except OSError:
+                continue
+        if found:
+            break
+    if not found:
+        return None
+    # Prefer BF16 -> F16 -> Q8_0 -> any other (avoid overly huge F32 when BF16/F16 exists)
+    for pref in ("bf16", "f16", "fp16", "q8_0"):
+        for f in found:
+            if pref in f.name.lower():
+                return f
+    return found[0]
 
 
 def find_primary_gguf(model_dir: Path) -> Optional[Path]:
@@ -337,6 +364,8 @@ class GGUFNativeBackend:
         if primary is None:
             raise RuntimeError(f"В папке {model_dir.name} не найден валидный .gguf файл")
         self.primary_gguf = primary
+        self.mmproj_path: Optional[Path] = find_mmproj_gguf(model_dir)
+        self.supports_vision: bool = self.mmproj_path is not None
 
         self.gguf_meta = parse_gguf_metadata(primary)
         self.arch = str(self.gguf_meta.get("general.architecture") or "llama")
@@ -479,6 +508,12 @@ class GGUFNativeBackend:
         if self.has_engram:
             # Official Unsloth Qwen4 Engram recipe: keep 20B per-layer token embeddings lazy on CPU/mmap
             cmd.extend(["-lzm", "on", "-ot", "per_layer_token_embd=CPU"])
+        if self.mmproj_path is not None:
+            cmd.extend([
+                "--mmproj", str(self.mmproj_path),
+                "--mmproj-offload",
+                "--image-max-tokens", "1024",
+            ])
 
         env = os.environ.copy()
         self._proc = subprocess.Popen(
@@ -596,6 +631,8 @@ class GGUFNativeBackend:
             "is_gguf": True,
             "quant_tag": self.quant_tag,
             "has_engram": self.has_engram,
+            "supports_vision": self.supports_vision,
+            "mmproj_name": self.mmproj_path.name if self.mmproj_path else None,
             "telemetry_mode": "gguf_fast",
             "is_looped": False,
             "is_moe": self.is_moe,
@@ -748,7 +785,8 @@ class GGUFNativeBackend:
         system_prompt: Optional[str] = None,
         rag_context: Optional[str] = None,
         fault: Optional[FaultConfig] = None,
-    ) -> Tuple[List[Dict[str, str]], int, List[Dict[str, Any]], Optional[Dict[str, Any]]]:
+        vision_info: Optional[Dict[str, Any]] = None,
+    ) -> Tuple[List[Dict[str, Any]], int, List[Dict[str, Any]], Optional[Dict[str, Any]]]:
         eff_sys = (system_prompt or "").strip() or SYSTEM_PROMPT
         if fault is not None and fault.mode == "false_refusal":
             eff_sys = (
@@ -761,7 +799,7 @@ class GGUFNativeBackend:
                 + "\n[ATTENTION BLINDNESS TEST]: Respond vaguely without referencing key nouns in the user prompt."
             )
 
-        messages: List[Dict[str, str]] = [{"role": "system", "content": eff_sys}]
+        messages: List[Dict[str, Any]] = [{"role": "system", "content": eff_sys}]
         sys_tokens = max(8, len(self._tokenize_raw(eff_sys)) + 4)
 
         rag_meta: Optional[Dict[str, Any]] = None
@@ -802,7 +840,24 @@ class GGUFNativeBackend:
                     "sample_displays": sample_words,
                 })
 
-        messages.append({"role": "user", "content": prompt.strip()})
+        user_text = prompt.strip() or "Подробно проанализируй и опиши это изображение."
+        if vision_info is not None and self.supports_vision:
+            messages.append({
+                "role": "user",
+                "content": [
+                    {"type": "image_url", "image_url": {"url": vision_info["model_data_url"]}},
+                    {"type": "text", "text": user_text},
+                ],
+            })
+        elif vision_info is not None:
+            meta_note = (
+                f"[Изображение {vision_info['orig_width']}x{vision_info['orig_height']} прикреплено, "
+                f"но для этой модели не подключён Vision-проектор mmproj. Сообщи пользователю, что нужно "
+                f"подключить модель с mmproj (например Qwen4-35B-A3B GGUF) для полноценного зрения.]\n"
+            )
+            messages.append({"role": "user", "content": meta_note + user_text})
+        else:
+            messages.append({"role": "user", "content": user_text})
         return messages, sys_tokens, mem_spans_meta, rag_meta
 
     def iter_generate_trace(
@@ -819,10 +874,15 @@ class GGUFNativeBackend:
         repetition_penalty: float = 1.05,
         system_prompt: Optional[str] = None,
         rag_context: Optional[str] = None,
+        images: Optional[List[str]] = None,
     ) -> Iterator[Dict[str, Any]]:
+        vision_info: Optional[Dict[str, Any]] = None
+        if images and images[0]:
+            vision_info = analyze_image_b64(images[0])
+
         tok_trace = self.encode_with_trace(prompt)
         messages, sys_tokens, mem_spans_meta, rag_meta = self._build_messages_and_accounting(
-            prompt, history, system_prompt, rag_context, fault
+            prompt, history, system_prompt, rag_context, fault, vision_info=vision_info
         )
 
         # Q8_0 KV-Cache accounting (1 byte per element instead of 2 bytes BF16)
@@ -832,13 +892,24 @@ class GGUFNativeBackend:
         gqa_ratio = max(1, self.n_raw_heads // max(1, self.n_kv_heads))
         mem_tok_total = sum(m["total_tokens"] for m in mem_spans_meta)
         rag_tok_total = rag_meta["total_tokens"] if rag_meta else 0
+        vis_tok_total = int(vision_info["vision_tokens_count"]) if (vision_info and self.supports_vision) else 0
         prompt_vis_tokens = list(tok_trace["tokens"])
         user_tok_count = max(1, len(prompt_vis_tokens) - 2)
-        base_ctx_tokens = sys_tokens + rag_tok_total + mem_tok_total + user_tok_count + 4
+        base_ctx_tokens = sys_tokens + rag_tok_total + mem_tok_total + vis_tok_total + user_tok_count + 4
 
         rope_freq_fast = 1.0
         rope_freq_mid = self.rope_theta ** (-32.0 / max(1, self.head_dim))
         rope_freq_slow = self.rope_theta ** (-96.0 / max(1, self.head_dim))
+
+        vision_mode = "native_mmproj" if (vision_info and self.supports_vision) else ("metadata_only" if vision_info else "none")
+        vision_init_payload: Optional[Dict[str, Any]] = None
+        if vision_info is not None:
+            vision_init_payload = {
+                k: v for k, v in vision_info.items() if k != "model_data_url"
+            }
+            vision_init_payload["supports_vision"] = self.supports_vision
+            vision_init_payload["vision_mode"] = vision_mode
+            vision_init_payload["mmproj_name"] = self.mmproj_path.name if self.mmproj_path else None
 
         yield {
             "type": "init",
@@ -864,6 +935,7 @@ class GGUFNativeBackend:
                 if rag_meta
                 else {"active": False, "tokens": 0, "total_tokens": 0, "preview": ""}
             ),
+            "vision_init": vision_init_payload,
             "rope_config": {
                 "rope_theta": self.rope_theta,
                 "head_dim": self.head_dim,
@@ -1498,6 +1570,18 @@ class GGUFNativeBackend:
                         "sink_col": causal_sink_col[mat_start:],
                     }
 
+                    step_vision_info = (
+                        compute_step_vision_focus(
+                            vision_info,
+                            disp,
+                            step_i,
+                            chosen_prob=chosen_prob,
+                            mode=vision_mode,
+                        )
+                        if vision_info is not None
+                        else None
+                    )
+
                     step_trace = {
                         "step_idx": step_i,
                         "context_tokens": ctx_tokens,
@@ -1510,6 +1594,7 @@ class GGUFNativeBackend:
                         "sampling": sampling_info,
                         "memory": step_memory_info,
                         "rag": step_rag_info,
+                        "vision": step_vision_info,
                         "attn_sinks": {
                             "mean_sink_share": mean_sink_share,
                             "layer_sink_shares": layer_sink_shares,
@@ -1572,9 +1657,11 @@ class GGUFNativeBackend:
         repetition_penalty: float = 1.05,
         system_prompt: Optional[str] = None,
         rag_context: Optional[str] = None,
+        images: Optional[List[str]] = None,
     ) -> Dict[str, Any]:
         steps = []
         tok_trace = None
+        vision_init = None
         done_evt: Dict[str, Any] = {}
         for evt in self.iter_generate_trace(
             prompt=prompt,
@@ -1588,9 +1675,11 @@ class GGUFNativeBackend:
             repetition_penalty=repetition_penalty,
             system_prompt=system_prompt,
             rag_context=rag_context,
+            images=images,
         ):
             if evt["type"] == "init":
                 tok_trace = evt["tokenization"]
+                vision_init = evt.get("vision_init")
             elif evt["type"] == "step":
                 steps.append(evt["step"])
             elif evt["type"] == "done":
@@ -1599,6 +1688,7 @@ class GGUFNativeBackend:
             "prompt": prompt,
             "answer": done_evt.get("answer", ""),
             "tokenization": tok_trace or self.encode_with_trace(prompt),
+            "vision_init": vision_init,
             "generated_token_ids": done_evt.get("generated_token_ids", []),
             "generated_tokens": done_evt.get("generated_tokens", []),
             "steps": steps,
