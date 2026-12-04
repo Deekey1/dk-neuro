@@ -197,7 +197,9 @@ export class AppUI {
   };
   private userPinnedInspector = false;
   private inspectorWidth = 336;
+  private leftPanelWidth = 308;
   private inspectorCollapsed = false;
+  private leftBodyEl!: HTMLElement;
   private inspectorBodyEl!: HTMLElement;
   private inspectorExpandBtnEl!: HTMLButtonElement;
 
@@ -241,7 +243,10 @@ export class AppUI {
     this.root.innerHTML = `
       <div class="viewport-3d" id="viewport-3d"></div>
       <header class="topbar" id="topbar"></header>
-      <aside class="side-panel left-panel" id="left-panel"></aside>
+      <aside class="side-panel left-panel" id="left-panel">
+        <div class="left-panel-scroll-body" id="left-scroll-body"></div>
+        <div class="left-panel-resizer" id="left-panel-resizer" title="Потяните, чтобы изменить ширину левой панели (двойной клик — сброс)"></div>
+      </aside>
       <aside class="side-panel right-panel" id="right-panel">
         <div class="inspector-resizer" id="inspector-resizer" title="Потяните, чтобы изменить ширину инспектора (двойной клик — сброс)"></div>
         <div class="inspector-topbar">
@@ -263,6 +268,7 @@ export class AppUI {
     const viewport = document.getElementById('viewport-3d')!;
     this.topBarEl = document.getElementById('topbar')!;
     this.leftPanelEl = document.getElementById('left-panel')!;
+    this.leftBodyEl = document.getElementById('left-scroll-body')!;
     this.rightPanelEl = document.getElementById('right-panel')!;
     this.inspectorBodyEl = document.getElementById('inspector-scroll-body')!;
     this.inspectorExpandBtnEl = document.getElementById('btn-expand-inspector') as HTMLButtonElement;
@@ -374,12 +380,21 @@ export class AppUI {
     }, 6000);
   }
 
+  private clampLeftPanelWidth(w: number): number {
+    const maxW = Math.max(320, Math.min(680, Math.round(window.innerWidth * 0.55)));
+    return Math.max(250, Math.min(maxW, Math.round(w)));
+  }
+
   private clampInspectorWidth(w: number): number {
     const maxW = Math.max(340, Math.min(720, Math.round(window.innerWidth * 0.58)));
     return Math.max(250, Math.min(maxW, Math.round(w)));
   }
 
   private applyInspectorLayout(): void {
+    if (this.leftPanelEl) {
+      this.leftPanelWidth = this.clampLeftPanelWidth(this.leftPanelWidth);
+      this.leftPanelEl.style.setProperty('--left-panel-w', `${this.leftPanelWidth}px`);
+    }
     if (!this.rightPanelEl) return;
     this.inspectorWidth = this.clampInspectorWidth(this.inspectorWidth);
     this.rightPanelEl.style.setProperty('--inspector-w', `${this.inspectorWidth}px`);
@@ -404,6 +419,10 @@ export class AppUI {
 
   private setupInspectorControls(): void {
     try {
+      const savedLeftW = Number(window.localStorage.getItem('dk_neuro_left_w'));
+      if (Number.isFinite(savedLeftW) && savedLeftW >= 250) {
+        this.leftPanelWidth = savedLeftW;
+      }
       const savedW = Number(window.localStorage.getItem('dk_neuro_inspector_w'));
       if (Number.isFinite(savedW) && savedW >= 250) {
         this.inspectorWidth = savedW;
@@ -414,6 +433,7 @@ export class AppUI {
     }
     this.applyInspectorLayout();
 
+    const leftResizer = document.getElementById('left-panel-resizer');
     const resizer = document.getElementById('inspector-resizer');
     const collapseBtn = document.getElementById('btn-collapse-inspector');
 
@@ -422,6 +442,52 @@ export class AppUI {
     });
     this.inspectorExpandBtnEl?.addEventListener('click', () => {
       this.setInspectorCollapsed(false);
+    });
+
+    leftResizer?.addEventListener('dblclick', () => {
+      this.leftPanelWidth = 308;
+      try {
+        window.localStorage.setItem('dk_neuro_left_w', '308');
+      } catch {
+        // ignore
+      }
+      this.applyInspectorLayout();
+      this.autoResizeChatInput();
+    });
+
+    leftResizer?.addEventListener('pointerdown', (e) => {
+      if (e.button !== 0) return;
+      e.preventDefault();
+      const startX = e.clientX;
+      const startW = this.leftPanelWidth;
+      this.leftPanelEl.classList.add('is-resizing');
+      leftResizer.classList.add('dragging');
+      document.body.classList.add('is-col-resizing');
+
+      const onMove = (ev: PointerEvent) => {
+        const dx = ev.clientX - startX;
+        this.leftPanelWidth = this.clampLeftPanelWidth(startW + dx);
+        this.leftPanelEl.style.setProperty('--left-panel-w', `${this.leftPanelWidth}px`);
+        this.autoResizeChatInput();
+      };
+
+      const onUp = () => {
+        window.removeEventListener('pointermove', onMove);
+        window.removeEventListener('pointerup', onUp);
+        window.removeEventListener('pointercancel', onUp);
+        this.leftPanelEl.classList.remove('is-resizing');
+        leftResizer.classList.remove('dragging');
+        document.body.classList.remove('is-col-resizing');
+        try {
+          window.localStorage.setItem('dk_neuro_left_w', String(this.leftPanelWidth));
+        } catch {
+          // ignore
+        }
+      };
+
+      window.addEventListener('pointermove', onMove);
+      window.addEventListener('pointerup', onUp);
+      window.addEventListener('pointercancel', onUp);
     });
 
     resizer?.addEventListener('dblclick', () => {
@@ -1743,7 +1809,7 @@ export class AppUI {
         ? `${savedTurnsCount} ход.`
         : '0 МБ';
 
-    this.leftPanelEl.innerHTML = `
+    this.leftBodyEl.innerHTML = `
       <div class="ag-chat-shell">
         <div class="hud-label">
           <span>Чат (синхронно с 3D)</span>
@@ -2071,6 +2137,7 @@ export class AppUI {
       };
       this.userPinnedInspector = true;
       this.hideSliderHoverCard();
+      if (this.inspectorCollapsed) this.setInspectorCollapsed(false);
       this.renderInspector();
     });
   }
@@ -2286,7 +2353,7 @@ export class AppUI {
             .join('')
         : `<p class="insp-text" style="font-size:11.5px;color:var(--text-dim);">Нажмите «С нуля», чтобы увидеть, как обратные потоки градиентов собирают смысл из случайного шума.</p>`;
 
-    this.leftPanelEl.innerHTML = `
+    this.leftBodyEl.innerHTML = `
       <div class="hud-block">
         <div class="hud-label">
           <span>Живое обучение (PyTorch)</span>
