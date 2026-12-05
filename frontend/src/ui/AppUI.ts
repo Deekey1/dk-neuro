@@ -247,6 +247,8 @@ export class AppUI {
   private autoApplyNextCodeReply = false;
   private autoFixAttempt = 0;
   private readonly maxAutoFixAttempts = 3;
+  private agentStepCount = 0;
+  private readonly maxAgentSteps = 7;
   private autoFixCancelled = false;
   private chatCodeBlocks: Array<{ code: string; lang: string }> = [];
   private chatPatchBlocks: Array<PatchHunk[]> = [];
@@ -254,6 +256,7 @@ export class AppUI {
   // Synchronized Antigravity-style Chat History
   private chatHistory: Array<{
     prompt: string;
+    apiPrompt?: string;
     imageDataUrl?: string | null;
     tokens: string[];
     fullAnswer: string;
@@ -267,10 +270,18 @@ export class AppUI {
     tokPerSec?: number;
     codeRuntime?: SandboxRuntime;
     isAutoFix?: boolean;
+    isAgentStep?: boolean;
     editorFilePath?: string;
     editorLines?: number;
     isPatchTurn?: boolean;
     truncated?: boolean;
+    toolSteps?: Array<{
+      icon: string;
+      label: string;
+      detail?: string;
+      ok?: boolean;
+      screenshot?: string | null;
+    }>;
   }> = [];
 
   constructor(root: HTMLElement) {
@@ -316,12 +327,22 @@ export class AppUI {
     this.sliderCardEl = document.getElementById('slider-hover-card') as HTMLDivElement;
 
     this.codeStudio = new CodeStudioPanel(this.codeStudioHostEl, {
-      onRequestFixWithLLM: (code, filename, runtime, errorLog) => {
+      onRequestFixWithLLM: (_code, filename, runtime, errorLog) => {
         this.autoApplyNextCodeReply = true;
         this.autoFixAttempt = 0;
+        this.agentStepCount = 0;
         this.autoFixCancelled = false;
-        const fixPrompt =
-          `Исправь ошибку в файле \`${filename}\` (язык: ${runtime}). Верни ТОЛЬКО точечную правку в блоке \`\`\`patch формата <<<<<<< SEARCH / ======= / >>>>>>> REPLACE (не переписывай неизменённые строки).\n\nОшибка:\n${errorLog.slice(0, 1800)}\n\nТекущий код:\n\`\`\`${runtime === 'web' ? 'html' : runtime}\n${code.slice(0, 7500)}\n\`\`\``;
+        const lineHit = errorLog.match(/(?:line\s+|:\s*)(\d{1,5})/i);
+        const nearSnippet = lineHit
+          ? '\n\nФрагмент файла рядом со строкой ошибки:\n' +
+            this.codeStudio.readFileLines(filename, Math.max(1, parseInt(lineHit[1], 10) - 14), parseInt(lineHit[1], 10) + 14).text
+          : '';
+        const fixPrompt = [
+          `Исправь ошибку в файле \`${filename}\` (язык: ${runtime}).`,
+          `Если нужно увидеть другие части файла — сначала вызови read_file / search_in_file, а затем внеси точечную правку через <edit_file path="${filename}"> (НЕ переписывай файл целиком без нужды!).`,
+          '',
+          `Ошибка:\n${errorLog.slice(0, 2000)}${nearSnippet}`,
+        ].join('\n');
         const shortErr = errorLog.trim().split('\n').slice(0, 3).join('\n').slice(0, 220);
         void this.runPrompt(fixPrompt, false, {
           displayPrompt: `✦ Исправь ошибку в ${filename} (${runtime}):\n${shortErr}`,
@@ -828,6 +849,7 @@ export class AppUI {
   private stopGeneration(): void {
     this.autoFixCancelled = true;
     this.autoFixAttempt = 0;
+    this.agentStepCount = 0;
     this.stopGenTimer();
     if (this.genAbortCtrl) {
       this.genAbortCtrl.abort();
@@ -854,6 +876,7 @@ export class AppUI {
   private clearChatMemory(): void {
     this.autoFixCancelled = true;
     this.autoFixAttempt = 0;
+    this.agentStepCount = 0;
     this.stopGenTimer();
     if (this.genAbortCtrl) {
       this.genAbortCtrl.abort();
@@ -971,113 +994,296 @@ export class AppUI {
     return m ? m[1].trim() : '';
   }
 
+  private isKnownCodeFenceLang(lang: string): boolean {
+    const l = lang.trim().toLowerCase();
+    return [
+      'html', 'htm', 'svg', 'three', 'threejs', 'css',
+      'python', 'py', 'python3',
+      'rust', 'rs',
+      'js', 'javascript', 'ts', 'typescript', 'node', 'mjs',
+    ].includes(l);
+  }
+
+  private looksLikeRealCode(body: string): boolean {
+    const t = body.trimStart();
+    const lines = body.split('\n').length;
+    if (lines < 4 || t.length < 60) return false;
+    return /^(?:<!doctype\s+html|<html\b|<svg\b|<!--\s*file:|use\s+std::|fn\s+main\s*\(|\/\/\s*file:|#\s*file:|import\s+[a-zA-Z_]|from\s+[a-zA-Z_]+\s+import\b|const\s+\w+\s*=|function\s+\w+)/i.test(
+      t,
+    );
+  }
+
   /**
-   * Streaming-safe parser that splits prose from fenced code/patch blocks even while
-   * the opening fence is still open and streaming token-by-token.
+   * Streaming-safe parser for DK NEURO Coding Agent replies:
+   * Supports:
+   * - <tool_call>{"name":"read_file"|"search_in_file"|"list_files"|"run_and_inspect","arguments":{...}}</tool_call>
+   * - <create_file path="...">...</create_file> (streams live straight into a new editor tab!)
+   * - <edit_file path="..." [start_line="..."] [end_line="..."]>...</edit_file> (line-range or SEARCH/REPLACE)
+   * - Markdown ```patch and language-tagged ```html / ```python / ```rust / ```js fences
+   * NEVER mistakes a 1-line untagged error quote (```\nFailed to execute...\n```) for a file!
    */
   private parseStreamingCodeResponse(rawText: string): {
     proseBefore: string;
     proseAfter: string;
+    cleanProse: string;
     hasFence: boolean;
     isPatch: boolean;
+    isToolOnly: boolean;
     fenceLang: string;
     codeBody: string;
     isClosed: boolean;
     explicitFilename: string;
     lineCount: number;
+    toolCalls: Array<{ name: string; arguments: Record<string, any> }>;
+    editBlocks: Array<{
+      path: string;
+      startLine?: number;
+      endLine?: number;
+      hunks: PatchHunk[];
+      rawBody: string;
+    }>;
   } {
-    const openMatch = /```([a-zA-Z0-9_+-]*)[ \t]*\r?\n/.exec(rawText);
-    if (!openMatch) {
-      // Fallback: if model started writing raw code directly without markdown backticks
-      const trimmed = rawText.trimStart();
-      const looksRawCode =
-        rawText.length > 70 &&
-        rawText.includes('\n') &&
-        (/^(?:<!doctype\s+html|<html\b|use\s+std::|fn\s+main\s*\(|import\s+[a-zA-Z_]|from\s+[a-zA-Z_]+\s+import\b)/i.test(
-          trimmed,
-        ));
-      if (looksRawCode) {
-        const cleanBody = trimmed.replace(/\n```\s*$/, '');
-        return {
-          proseBefore: '',
-          proseAfter: '',
-          hasFence: true,
-          isPatch: false,
-          fenceLang: '',
-          codeBody: cleanBody,
-          isClosed: false,
-          explicitFilename: this.extractFilenameHintFromCode(cleanBody),
-          lineCount: Math.max(1, cleanBody.split('\n').length),
-        };
+    const toolCalls: Array<{ name: string; arguments: Record<string, any> }> = [];
+    // 1) JSON <tool_call>{...}</tool_call>
+    const tcRe = /<tool_call>\s*([\s\S]*?)\s*<\/tool_call>/gi;
+    let tm: RegExpExecArray | null;
+    while ((tm = tcRe.exec(rawText)) !== null) {
+      try {
+        const parsedObj = JSON.parse(tm[1]);
+        if (parsedObj && typeof parsedObj.name === 'string') {
+          toolCalls.push({
+            name: String(parsedObj.name).trim(),
+            arguments:
+              parsedObj.arguments && typeof parsedObj.arguments === 'object'
+                ? parsedObj.arguments
+                : {},
+          });
+        }
+      } catch {
+        // ignore malformed JSON
       }
-      // Hide incomplete opening fence line like "```ht" while typing the tag
-      const pendingFenceIdx = rawText.lastIndexOf('```');
-      const safeProse =
-        pendingFenceIdx >= 0 && !rawText.slice(pendingFenceIdx).includes('\n')
-          ? rawText.slice(0, pendingFenceIdx).trim()
-          : rawText.trim();
-      const isPatchRaw = /<{5,9}\s*SEARCH/.test(rawText);
+    }
+
+    // 2) Clean XML tool tags: <read_file path="..." start_line="..." end_line="..." />, <search_in_file ... />, <list_files />, <run_and_inspect ... />
+    const parseXmlAttrs = (attrStr: string): Record<string, any> => {
+      const out: Record<string, any> = {};
+      const aRe = /([a-zA-Z0-9_-]+)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s/>]+))/g;
+      let am: RegExpExecArray | null;
+      while ((am = aRe.exec(attrStr)) !== null) {
+        const k = am[1];
+        const v = am[2] ?? am[3] ?? am[4] ?? '';
+        if (v === 'true') out[k] = true;
+        else if (v === 'false') out[k] = false;
+        else if (/^\d+$/.test(v)) out[k] = parseInt(v, 10);
+        else out[k] = v;
+      }
+      return out;
+    };
+    const xmlToolRe =
+      /<(read_file|search_in_file|list_files|run_and_inspect|inspect_preview)\b([^>]*?)(?:\/>|>\s*<\/\1>)/gi;
+    let xm: RegExpExecArray | null;
+    while ((xm = xmlToolRe.exec(rawText)) !== null) {
+      toolCalls.push({
+        name: xm[1].toLowerCase(),
+        arguments: parseXmlAttrs(xm[2] || ''),
+      });
+    }
+
+    const editBlocks: Array<{
+      path: string;
+      startLine?: number;
+      endLine?: number;
+      hunks: PatchHunk[];
+      rawBody: string;
+    }> = [];
+    const efRe = /<edit_file\b([^>]*)>\r?\n?([\s\S]*?)\r?\n?<\/edit_file>/gi;
+    let em: RegExpExecArray | null;
+    while ((em = efRe.exec(rawText)) !== null) {
+      const attrs = em[1] || '';
+      const body = em[2] || '';
+      const pathM = attrs.match(/path\s*=\s*["']([^"']+)["']/i);
+      const sM = attrs.match(/start_line\s*=\s*["']?(\d+)["']?/i);
+      const eM = attrs.match(/end_line\s*=\s*["']?(\d+)["']?/i);
+      const hunks = this.extractPatchHunks(body);
+      editBlocks.push({
+        path: pathM ? pathM[1].trim() : '',
+        startLine: sM ? parseInt(sM[1], 10) : undefined,
+        endLine: eM ? parseInt(eM[1], 10) : undefined,
+        hunks,
+        rawBody: body,
+      });
+    }
+
+    const stripTagsForProse = (s: string): string =>
+      s
+        .replace(/<tool_call>[\s\S]*?(?:<\/tool_call>|$)/gi, '')
+        .replace(/<(?:read_file|search_in_file|list_files|run_and_inspect|inspect_preview)\b[^>]*?(?:\/>|>\s*<\/(?:read_file|search_in_file|list_files|run_and_inspect|inspect_preview)>|$)/gi, '')
+        .replace(/<\/(?:read_file|search_in_file|list_files|run_and_inspect|inspect_preview|tool_call)>/gi, '')
+        .replace(/<edit_file\b[^>]*>[\s\S]*?(?:<\/edit_file>|$)/gi, '')
+        .replace(/<create_file\b[^>]*>[\s\S]*?(?:<\/create_file>|$)/gi, '')
+        .replace(/```[a-zA-Z0-9_+-]*[ \t]*\r?\n[\s\S]*?(?:\r?\n```|$)/g, '')
+        .replace(/<{5,9}\s*SEARCH[\s\S]*?(?:>{5,9}\s*REPLACE|$)/g, '')
+        .replace(/\n{3,}/g, '\n\n')
+        .trim();
+
+    // 1) Explicit <create_file path="..."> (highest priority — streams live into new tab!)
+    const cfOpen = /<create_file\b([^>]*)>\r?\n?/i.exec(rawText);
+    if (cfOpen) {
+      const attrs = cfOpen[1] || '';
+      const pathM = attrs.match(/path\s*=\s*["']([^"']+)["']/i);
+      const explicitFilename = pathM ? pathM[1].trim() : '';
+      const proseBefore = stripTagsForProse(rawText.slice(0, cfOpen.index));
+      const rest = rawText.slice(cfOpen.index + cfOpen[0].length);
+      const cfClose = /\r?\n?<\/create_file>/i.exec(rest);
+      let codeBody = cfClose ? rest.slice(0, cfClose.index) : rest.replace(/<\/?create_file[^>]*$/i, '');
+      // Strip accidental outer ```lang fence if model wrapped code inside <create_file>
+      const innerFence = /^```[a-zA-Z0-9_+-]*\r?\n([\s\S]*?)(?:\r?\n```)?\s*$/.exec(codeBody.trim());
+      if (innerFence) codeBody = innerFence[1];
+      const isClosed = Boolean(cfClose);
+      const proseAfter = cfClose ? stripTagsForProse(rest.slice(cfClose.index + cfClose[0].length)) : '';
+      const extLang = explicitFilename.split('.').pop()?.toLowerCase() || '';
       return {
-        proseBefore: isPatchRaw ? '' : safeProse,
-        proseAfter: '',
-        hasFence: isPatchRaw,
-        isPatch: isPatchRaw,
-        fenceLang: isPatchRaw ? 'patch' : '',
-        codeBody: isPatchRaw ? rawText : '',
-        isClosed: false,
-        explicitFilename: '',
-        lineCount: Math.max(1, rawText.split('\n').length),
+        proseBefore,
+        proseAfter,
+        cleanProse: [proseBefore, proseAfter].filter(Boolean).join('\n'),
+        hasFence: true,
+        isPatch: false,
+        isToolOnly: false,
+        fenceLang: extLang,
+        codeBody,
+        isClosed,
+        explicitFilename: explicitFilename || this.extractFilenameHintFromCode(codeBody),
+        lineCount: Math.max(1, codeBody.split('\n').length),
+        toolCalls,
+        editBlocks,
       };
     }
 
-    const fenceStart = openMatch.index;
-    const bodyStart = fenceStart + openMatch[0].length;
-    const fenceLang = (openMatch[1] || '').trim().toLowerCase();
-    const proseBefore = rawText.slice(0, fenceStart).trim();
-    const rest = rawText.slice(bodyStart);
-
-    // Find closing ``` on its own line (or end of text)
-    const closeMatch = /\r?\n```(?:[ \t]*(?:\r?\n|$))/.exec(rest);
-    let codeBody: string;
-    let isClosed = false;
-    let proseAfter = '';
-    if (closeMatch) {
-      codeBody = rest.slice(0, closeMatch.index);
-      isClosed = true;
-      proseAfter = rest.slice(closeMatch.index + closeMatch[0].length).trim();
-    } else {
-      // Trim trailing partial backticks at very end of stream so they don't flicker in the editor
-      codeBody = rest.replace(/\r?\n?`{1,3}$/, '');
+    // 2) Streaming or complete <edit_file ...>
+    const efOpen = /<edit_file\b([^>]*)>\r?\n?/i.exec(rawText);
+    if (efOpen) {
+      const attrs = efOpen[1] || '';
+      const pathM = attrs.match(/path\s*=\s*["']([^"']+)["']/i);
+      const rest = rawText.slice(efOpen.index + efOpen[0].length);
+      const closed = /<\/edit_file>/i.test(rest);
+      const bodySoFar = rest.replace(/<\/edit_file>[\s\S]*$/i, '');
+      const cleanProse = stripTagsForProse(rawText);
+      return {
+        proseBefore: stripTagsForProse(rawText.slice(0, efOpen.index)),
+        proseAfter: closed ? stripTagsForProse(rawText.slice(rawText.lastIndexOf('</edit_file>') + 12)) : '',
+        cleanProse,
+        hasFence: true,
+        isPatch: true,
+        isToolOnly: false,
+        fenceLang: 'patch',
+        codeBody: bodySoFar,
+        isClosed: closed,
+        explicitFilename: pathM ? pathM[1].trim() : '',
+        lineCount: Math.max(1, bodySoFar.split('\n').length),
+        toolCalls,
+        editBlocks,
+      };
     }
 
-    const isPatch =
-      fenceLang === 'patch' ||
-      fenceLang === 'diff' ||
-      /<{5,9}\s*SEARCH/.test(codeBody);
+    // 3) Scan markdown fenced blocks safely (SKIP bare 1-line error quotes!)
+    const fenceOpenRe = /```([a-zA-Z0-9_+-]*)[ \t]*\r?\n/g;
+    let fm: RegExpExecArray | null;
+    while ((fm = fenceOpenRe.exec(rawText)) !== null) {
+      const fenceStart = fm.index;
+      const bodyStart = fenceStart + fm[0].length;
+      const fenceLang = (fm[1] || '').trim().toLowerCase();
+      const rest = rawText.slice(bodyStart);
+      const closeMatch = /\r?\n```(?:[ \t]*(?:\r?\n|$))/.exec(rest);
+      const isClosed = Boolean(closeMatch);
+      const codeBody = closeMatch
+        ? rest.slice(0, closeMatch.index)
+        : rest.replace(/\r?\n?`{1,3}$/, '');
 
+      const isPatch =
+        fenceLang === 'patch' ||
+        fenceLang === 'diff' ||
+        /<{5,9}\s*SEARCH/.test(codeBody);
+
+      if (isPatch) {
+        const proseBefore = stripTagsForProse(rawText.slice(0, fenceStart));
+        const proseAfter = closeMatch
+          ? stripTagsForProse(rest.slice(closeMatch.index + closeMatch[0].length))
+          : '';
+        return {
+          proseBefore,
+          proseAfter,
+          cleanProse: [proseBefore, proseAfter].filter(Boolean).join('\n'),
+          hasFence: true,
+          isPatch: true,
+          isToolOnly: false,
+          fenceLang: 'patch',
+          codeBody,
+          isClosed,
+          explicitFilename: '',
+          lineCount: Math.max(1, codeBody.split('\n').length),
+          toolCalls,
+          editBlocks,
+        };
+      }
+
+      // Accept fenced code ONLY if it has a real code language tag OR genuinely looks like >=4 lines of real code!
+      // This prevents 1-line untagged error quotes (` ```\nFailed to execute...\n``` `) from EVER overwriting a file!
+      const validCodeBlock =
+        this.isKnownCodeFenceLang(fenceLang) || (!fenceLang && this.looksLikeRealCode(codeBody));
+      if (validCodeBlock) {
+        const proseBefore = stripTagsForProse(rawText.slice(0, fenceStart));
+        const proseAfter = closeMatch
+          ? stripTagsForProse(rest.slice(closeMatch.index + closeMatch[0].length))
+          : '';
+        return {
+          proseBefore,
+          proseAfter,
+          cleanProse: [proseBefore, proseAfter].filter(Boolean).join('\n'),
+          hasFence: true,
+          isPatch: false,
+          isToolOnly: false,
+          fenceLang,
+          codeBody,
+          isClosed,
+          explicitFilename: this.extractFilenameHintFromCode(codeBody),
+          lineCount: Math.max(1, codeBody.split('\n').length),
+          toolCalls,
+          editBlocks,
+        };
+      }
+
+      // Skip past this non-code block (e.g. quoted console error) and keep scanning!
+      if (closeMatch) {
+        fenceOpenRe.lastIndex = bodyStart + closeMatch.index + closeMatch[0].length;
+      } else {
+        break;
+      }
+    }
+
+    // 4) Pure tool_call(s) or pending XML tool tag while streaming
+    const hasToolCallTag =
+      toolCalls.length > 0 ||
+      /<(?:tool_call|read_file|search_in_file|list_files|run_and_inspect|inspect_preview)\b/i.test(rawText);
+    const isPatchRaw = /<{5,9}\s*SEARCH/.test(rawText);
+    const cleanProse = stripTagsForProse(rawText);
     return {
-      proseBefore,
-      proseAfter,
-      hasFence: true,
-      isPatch,
-      fenceLang,
-      codeBody,
-      isClosed,
-      explicitFilename: isPatch ? '' : this.extractFilenameHintFromCode(codeBody),
-      lineCount: Math.max(1, codeBody.split('\n').length),
+      proseBefore: cleanProse,
+      proseAfter: '',
+      cleanProse,
+      hasFence: isPatchRaw,
+      isPatch: isPatchRaw,
+      isToolOnly: hasToolCallTag && !isPatchRaw,
+      fenceLang: isPatchRaw ? 'patch' : '',
+      codeBody: isPatchRaw ? rawText : '',
+      isClosed: false,
+      explicitFilename: '',
+      lineCount: Math.max(1, rawText.split('\n').length),
+      toolCalls,
+      editBlocks,
     };
   }
 
   private extractFirstCodeBlock(md: string): { code: string; lang: string } | null {
-    const re = /```([a-zA-Z0-9_+-]*)\n([\s\S]*?)```/g;
-    let m: RegExpExecArray | null;
-    while ((m = re.exec(md)) !== null) {
-      const lang = (m[1] || '').trim().toLowerCase();
-      if (lang === 'patch' || lang === 'diff') continue;
-      const code = m[2].trim();
-      if (code) return { lang, code };
-    }
-    // Fallback for unclosed code block so code is NEVER lost even on long outputs
     const parsed = this.parseStreamingCodeResponse(md);
     if (parsed.hasFence && !parsed.isPatch && parsed.codeBody.trim().length > 20) {
       return { lang: parsed.fenceLang, code: parsed.codeBody.trim() };
@@ -1096,67 +1302,88 @@ export class AppUI {
   private buildCodeSystemPrompt(
     runtime: SandboxRuntime,
     filename: string,
-    code: string,
     includeCodeBody: boolean,
   ): string {
-    const langMeta: Record<SandboxRuntime, { label: string; fence: string; fileHint: string; rules: string }> = {
+    const langMeta: Record<SandboxRuntime, { label: string; fence: string; sampleFile: string; rules: string }> = {
       python: {
         label: 'Python 3',
         fence: 'python',
-        fileHint: '# file: name.py',
+        sampleFile: 'fractal.py',
         rules:
-          'Доступны numpy, matplotlib, Pillow (PIL). Графики выводи через `plt.show()` (автоматически сохраняются в PNG-превью). Также можно сохранять `preview.svg` или `preview.html`. Всегда добавляй краткие самопроверки `assert` в конце программы, чтобы песочница автоматически проверила корректность.',
+          'Доступны numpy, matplotlib, Pillow (PIL). Графики выводи через `plt.show()` (автосохранение PNG). Также можно сохранять `preview.svg` / `preview.html`. Добавляй самопроверки `assert`.',
       },
       web: {
         label: 'HTML / CSS / JS / Three.js',
         fence: 'html',
-        fileHint: '<!-- file: name.html -->',
+        sampleFile: 'fluid_sim.html',
         rules:
-          'Пиши полный самодостаточный HTML-документ (`<!doctype html>...`) в одном блоке ```html. Для 3D используй локальные ES modules: `import * as THREE from \'three\'; import { OrbitControls } from \'three/addons/controls/OrbitControls.js\';` (работает офлайн через importmap, НЕ используй внешние CDN). Ошибки JS и консоли автоматически перехватываются песочницей.',
+          'Пиши полный самодостаточный HTML-документ (`<!doctype html>...</html>`). Для 3D используй локальные ES modules: `import * as THREE from \'three\'; import { OrbitControls } from \'three/addons/controls/OrbitControls.js\';` (работает офлайн через importmap, НЕ используй внешние CDN). Для `<canvas>` всегда проверяй `if (W <= 0 || H <= 0) return;` и корректно инициализируй размеры при загрузке и resize.',
       },
       node: {
         label: 'Node.js (JavaScript)',
         fence: 'js',
-        fileHint: '// file: name.js',
+        sampleFile: 'app.js',
         rules:
-          'Пиши чистый JavaScript под Node.js (только встроенные модули `node:*` / `fs` / `assert`). Для графического превью можешь записать `preview.svg` или `preview.html` через `fs.writeFileSync`. Добавляй самопроверки через `assert` (`node:assert`).',
+          'Пиши чистый JavaScript под Node.js (только встроенные модули `node:*` / `fs` / `assert`). Для визуального превью можно сохранить `preview.svg` или `preview.html`. Добавляй проверки через `node:assert`.',
       },
       rust: {
         label: 'Rust (нативный rustc -O, только std)',
         fence: 'rust',
-        fileHint: '// file: name.rs',
+        sampleFile: 'program.rs',
         rules:
-          'Используй ТОЛЬКО стандартную библиотеку `std::*` (внешние крейты недоступны, компиляция идёт через `rustc -O`). ПЕСОЧНИЦА ПОДДЕРЖИВАЕТ ВИЗУАЛЬНОЕ ПРЕВЬЮ ДЛЯ RUST: для векторной/анимированной графики пиши `std::fs::write("preview.svg", ...)`, для интерактивного 2D/3D Canvas/Three.js превью пиши `std::fs::write("preview.html", ...)`, для растрового рендера (raytracer, фрактал) — `preview.ppm` (формат P6, автоконвертация в PNG). Всегда включай `#[cfg(test)] mod tests { #[test] ... }` — песочница автоматически прогоняет `rustc --test`!',
+          'Используй ТОЛЬКО стандартную библиотеку `std::*` (внешние крейты недоступны, компиляция `rustc -O`). Для визуального превью пиши `preview.svg`, `preview.html` или `preview.ppm` (P6, авто-PNG). Всегда включай `#[cfg(test)] mod tests { #[test] ... }` — песочница автоматически прогоняет `rustc --test`.',
       },
     };
 
     const spec = langMeta[runtime] || langMeta.python;
-    const hasExistingCode = includeCodeBody && code.trim().length > 0;
+    const workspaceOverview = this.codeStudio.getWorkspaceOverview();
+    const fileOutline = includeCodeBody ? this.codeStudio.getFileOutline(filename) : '';
+    const hasVision = Boolean(this.info?.model_config?.supports_vision);
+
     const lines = [
-      'Ты — опытный инженер-программист в среде DK NEURO Coding Sandbox с автоматическим тестированием и самоисправлением.',
-      `АКТИВНЫЙ ЯЗЫК В ВЕРХНЕМ МЕНЮ ПЕСОЧНИЦЫ: ${spec.label} (активный файл: ${filename}).`,
-      `СТРОГОЕ ПРАВИЛО ЯЗЫКА: пиши и правь код СТРОГО на языке ${spec.label} (блок \`\`\`${spec.fence} или \`\`\`patch). ИГНОРИРУЙ код на других языках из более ранних сообщений, если пользователь переключил вкладку языка!`,
+      'Ты — автономный AI-инженер внутри IDE-среды DK NEURO Coding Studio (как Cursor / Antigravity).',
+      'У ТЕБЯ ЕСТЬ ПРЯМЫЕ ИНСТРУМЕНТЫ для чтения любых строк своих файлов, поиска по коду, точечных правок прямо в редакторе, запуска программ и инспекции живого окна превью.',
+      `АКТИВНЫЙ ЯЗЫК В ВЕРХНЕМ МЕНЮ: ${spec.label} (активная вкладка: ${filename}). Пиши и правь код СТРОГО на языке ${spec.label}.`,
       spec.rules,
-      'ФОРМАТ ОТВЕТА ДЛЯ РЕДАКТОРА:',
-      `- Сначала напиши 1 короткую фразу по-русски (что создаёшь или меняешь), затем СРАЗУ блок кода — интерфейс сам откроет новую вкладку редактора и запишет код туда в реальном времени (не дублируй объяснения кода в чате).`,
-      `- Для НОВОЙ программы (если пользователь просит создать новую программу/игру/симуляцию/скрипт, отличную от текущего файла) — верни ПОЛНЫЙ, законченный, запускаемый код в одном блоке \`\`\`${spec.fence}, указав короткое ASCII-имя файла на самой первой строке внутри блока в виде \`${spec.fileHint}\`. Пиши код лаконично и ДО КОНЦА, обязательно закрыв блок \`\`\`.`,
-      'После твоего ответа песочница АВТОМАТИЧЕСКИ запустит код и юнит-тесты; если возникнет ошибка компиляции, рантайма, JS или assert/#[test], вывод ошибки вернётся тебе для исправления.',
+      '',
+      '=== ТВОИ ИНСТРУМЕНТЫ (единый XML-формат) ===',
+      '1) Прочитать точные пронумерованные строки любого файла (НИКОГДА не угадывай строки и не говори «нет доступа к файлу» — просто вызови read_file!):',
+      `<read_file path="${filename}" start_line="1" end_line="220" />`,
+      '2) Найти строку/функцию/переменную в файле:',
+      `<search_in_file path="${filename}" query="createImageData" />`,
+      '3) Список всех файлов/вкладок:',
+      '<list_files />',
+      `4) Запустить код и проинспектировать живое окно превью (JS-ошибки, размеры canvas, заполненность пикселей, FPS${hasVision ? ', + реальный Vision-скриншот превью!' : ''}):`,
+      `<run_and_inspect capture_screenshot="${hasVision ? 'true' : 'false'}" />`,
+      '5) Внести ТОЧЕЧНУЮ правку прямо внутрь существующего файла (НЕ переписывай весь файл целиком!):',
+      `Вариант А — по контексту SEARCH/REPLACE:`,
+      `<edit_file path="${filename}">`,
+      '<<<<<<< SEARCH',
+      'точные существующие строки из файла (3–8 строк)',
+      '=======',
+      'новые изменённые строки',
+      '>>>>>>> REPLACE',
+      '</edit_file>',
+      `Вариант Б — по точным номерам строк из read_file:`,
+      `<edit_file path="${filename}" start_line="42" end_line="50">`,
+      'новый код вместо строк 42–50',
+      '</edit_file>',
+      `6) Создать НОВУЮ программу в НОВОЙ вкладке редактора (код пойдёт сразу в редактор, а не в чат):`,
+      `<create_file path="${spec.sampleFile}">`,
+      'полный законченный код программы до самого конца',
+      '</create_file>',
+      '',
+      '=== ПРАВИЛА РАБОТЫ АГЕНТА ===',
+      '- При правке существующего файла: если нужных строк нет целиком в обзоре ниже — СНАЧАЛА вызови read_file или search_in_file (и больше ничего, жди результата инструмента), затем внеси точечную правку через <edit_file>.',
+      '- Не пиши длинные рассуждения вслух («пользователь просит... мне нужно...») и не цитируй ошибки в ``` — сразу вызывай инструмент или вноси правку.',
+      '- При создании НОВОЙ программы используй <create_file path="..."> — после завершения песочница сама запустит код и проверит превью.',
+      '- После успешного выполнения дай краткий итог пользователю (1–3 предложения по-русски).',
+      '',
+      workspaceOverview,
     ];
 
-    if (hasExistingCode) {
-      lines.push(
-        `ПРАВИЛО ПРАВОК ТЕКУЩЕГО ФАЙЛА (${filename}): когда пользователь просит изменить, доработать, улучшить или исправить УЖЕ открытый файл \`${filename}\` — НЕ переписывай весь файл заново! Возвращай точечную правку в блоке \`\`\`patch формата:`,
-        '```patch',
-        '<<<<<<< SEARCH',
-        'точные существующие строки из файла (3–8 строк контекста, буква в букву)',
-        '=======',
-        'новые изменённые строки',
-        '>>>>>>> REPLACE',
-        '```',
-      );
-      lines.push(
-        `\nТекущий открытый файл в песочнице (${filename}, ${spec.label}):\n\`\`\`${spec.fence}\n${code.slice(0, 12000)}\n\`\`\``,
-      );
+    if (fileOutline) {
+      lines.push('', '=== КОД АКТИВНОЙ ВКЛАДКИ ===', fileOutline);
     }
 
     return lines.join('\n');
@@ -1171,6 +1398,13 @@ export class AppUI {
       editorLines?: number;
       isPatchTurn?: boolean;
       truncated?: boolean;
+      toolSteps?: Array<{
+        icon: string;
+        label: string;
+        detail?: string;
+        ok?: boolean;
+        screenshot?: string | null;
+      }>;
     },
     liveTabPromise: Promise<string> | null,
     promptHint: string,
@@ -1182,78 +1416,201 @@ export class AppUI {
     }
     if (this.autoFixCancelled) return;
 
-    const hunks = this.extractPatchHunks(answer);
     const parsed = this.parseStreamingCodeResponse(answer);
     const autoFixOn = this.codeStudio.isAutoFixEnabled();
+    const hasVision = Boolean(this.info?.model_config?.supports_vision);
+    const stepsLog = (liveTurnRef.toolSteps = liveTurnRef.toolSteps || []);
+    const toolObservations: string[] = [];
+    let needsFollowupTurn = false;
+    let followupScreenshot: string | null = null;
+    let didModifyCode = false;
+    let explicitRunRequested = false;
+    let explicitWantShot = false;
 
-    if (hunks.length > 0 && !this.codeStudio.isEditorStreaming()) {
-      liveTurnRef.isPatchTurn = true;
-      const pRes = await this.codeStudio.applySearchReplacePatches(hunks, false);
-      liveTurnRef.editorFilePath = this.codeStudio.getActiveContext()?.filename;
-      this.updateChatMessagesView();
-      if (pRes.applied === 0 && pRes.failed > 0) {
-        if (parsed.hasFence && !parsed.isPatch && parsed.codeBody.trim().length > 20) {
-          const rt = this.runtimeFromFenceLang(parsed.fenceLang, targetRuntime);
-          const fn = wasAutoFix
-            ? this.codeStudio.getActiveContext()?.filename || this.codeStudio.pickNewFilename(rt, promptHint)
-            : this.codeStudio.pickNewFilename(rt, promptHint, parsed.explicitFilename);
-          await this.codeStudio.beginLiveCodeTab(fn, rt, wasAutoFix);
-          const savedPath = await this.codeStudio.finishLiveCodeTab(parsed.codeBody.trim());
-          liveTurnRef.editorFilePath = savedPath;
-          liveTurnRef.editorLines = parsed.lineCount;
-          this.updateChatMessagesView();
-        } else if (autoFixOn && this.autoFixAttempt < this.maxAutoFixAttempts && !this.autoFixCancelled) {
-          this.autoFixAttempt += 1;
-          const attempt = this.autoFixAttempt;
-          const ctx = this.codeStudio.getActiveContext();
-          const fname = ctx?.filename || 'file';
-          const rt = ctx?.runtime || targetRuntime;
-          this.codeStudio.setAutoFixStatus(
-            'fixing',
-            `⟳ Авто-фикс (${attempt}/${this.maxAutoFixAttempts}): патч не совпал, уточняю правку...`,
-          );
-          const apiPrompt = [
-            `Твой патч SEARCH/REPLACE для файла \`${fname}\` (${rt}) не совпал с текущим текстом файла.`,
-            `Сверься с актуальным содержимым файла \`${fname}\` в системном контексте и верни корректный \`\`\`patch с точными существующими строками (или полный исправленный файл в блоке \`\`\`${rt === 'web' ? 'html' : rt}).`,
-          ].join('\n');
-          await this.runPrompt(apiPrompt, false, {
-            isAutoFix: true,
-            displayPrompt: `🛠 Авто-фикс (${attempt}/${this.maxAutoFixAttempts} · ${fname}): блок SEARCH не совпал с файлом, повторяю правку...`,
+    // 1) Execute read-only / inspection tool calls (list_files, read_file, search_in_file, run_and_inspect)
+    for (const tc of parsed.toolCalls) {
+      const name = tc.name.toLowerCase();
+      const args = tc.arguments || {};
+      if (name === 'list_files') {
+        const overview = this.codeStudio.getWorkspaceOverview();
+        stepsLog.push({ icon: '📂', label: `list_files (${this.codeStudio.getFileNames().length} ф.)`, ok: true });
+        toolObservations.push(`[tool_result: list_files]\n${overview}`);
+        needsFollowupTurn = true;
+      } else if (name === 'read_file') {
+        const p = String(args.path || this.codeStudio.getActiveContext()?.filename || '');
+        const sLine = Number(args.start_line ?? args.startLine ?? 1);
+        const eLine = Number(args.end_line ?? args.endLine ?? sLine + 219);
+        const res = this.codeStudio.readFileLines(p, sLine, eLine);
+        stepsLog.push({
+          icon: '📖',
+          label: `read_file ${res.path} (стр. ${res.startLine}–${res.endLine}/${res.totalLines})`,
+          ok: res.ok,
+        });
+        toolObservations.push(`[tool_result: read_file]\n${res.ok ? res.text : res.error}`);
+        needsFollowupTurn = true;
+      } else if (name === 'search_in_file' || name === 'grep' || name === 'search') {
+        const p = String(args.path || this.codeStudio.getActiveContext()?.filename || '');
+        const q = String(args.query || args.pattern || '');
+        const res = this.codeStudio.searchInFile(p, q);
+        stepsLog.push({
+          icon: '🔎',
+          label: `search «${q.slice(0, 28)}» в ${p} (${res.matchCount} совп.)`,
+          ok: res.ok,
+        });
+        toolObservations.push(`[tool_result: search_in_file]\n${res.text}`);
+        needsFollowupTurn = true;
+      } else if (name === 'run_and_inspect' || name === 'run' || name === 'inspect_preview') {
+        explicitRunRequested = true;
+        if (args.capture_screenshot !== false && hasVision) {
+          explicitWantShot = true;
+        }
+        if (typeof args.entry === 'string' && args.entry.trim()) {
+          await this.codeStudio.focusFileTab(args.entry.trim());
+        }
+      } else if (name === 'edit_file') {
+        // Also support JSON-encoded edit_file tool calls gracefully
+        const p = String(args.path || this.codeStudio.getActiveContext()?.filename || '');
+        if (typeof args.start_line === 'number' && typeof args.end_line === 'number' && typeof args.new_code === 'string') {
+          const r = await this.codeStudio.applyLineRangeEdit(p, args.start_line, args.end_line, args.new_code, false);
+          didModifyCode = true;
+          liveTurnRef.isPatchTurn = true;
+          liveTurnRef.editorFilePath = this.codeStudio.getActiveContext()?.filename;
+          stepsLog.push({
+            icon: '✦',
+            label: `edit_file ${p} (стр. ${args.start_line}–${args.end_line} · +${r.addedLines}/-${r.removedLines})`,
+            ok: r.applied > 0,
           });
-          return;
-        } else {
-          this.codeStudio.setAutoFixStatus('failed', '✕ Не удалось применить патч SEARCH/REPLACE');
-          return;
+          const around = this.codeStudio.readFileLines(p, Math.max(1, r.firstChangedLine - 4), r.firstChangedLine + r.addedLines + 4);
+          toolObservations.push(`[tool_result: edit_file OK]\n${around.text}`);
+        } else if (typeof args.search === 'string' && typeof args.replace === 'string') {
+          const r = await this.codeStudio.applySearchReplaceToFile(p, [{ search: args.search, replace: args.replace }], false);
+          didModifyCode = r.applied > 0;
+          liveTurnRef.isPatchTurn = true;
+          liveTurnRef.editorFilePath = this.codeStudio.getActiveContext()?.filename;
+          stepsLog.push({
+            icon: '✦',
+            label: `edit_file ${p} (+${r.addedLines}/-${r.removedLines})`,
+            ok: r.applied > 0,
+          });
+          toolObservations.push(
+            r.applied > 0
+              ? `[tool_result: edit_file OK]\nПрименено (+${r.addedLines}/-${r.removedLines} стр.)`
+              : `[tool_result: edit_file FAILED]\nФрагмент search не совпал с файлом ${p}. Вызови read_file для просмотра точных строк.`,
+          );
+          if (r.applied === 0) needsFollowupTurn = true;
         }
       }
-    } else if (this.codeStudio.isEditorStreaming()) {
+    }
+
+    // 2) Execute <edit_file ...> XML blocks (both line-range and SEARCH/REPLACE!)
+    if (parsed.editBlocks.length > 0 && !this.codeStudio.isEditorStreaming()) {
+      liveTurnRef.isPatchTurn = true;
+      for (const eb of parsed.editBlocks) {
+        const targetPath = eb.path || this.codeStudio.getActiveContext()?.filename || '';
+        if (eb.hunks.length > 0) {
+          const pRes = await this.codeStudio.applySearchReplaceToFile(targetPath, eb.hunks, false);
+          liveTurnRef.editorFilePath = this.codeStudio.getActiveContext()?.filename || targetPath;
+          if (pRes.applied > 0) {
+            didModifyCode = true;
+            stepsLog.push({
+              icon: '✦',
+              label: `Правка ${liveTurnRef.editorFilePath} (${pRes.applied} бл. · +${pRes.addedLines}/-${pRes.removedLines})`,
+              ok: true,
+            });
+            const around = this.codeStudio.readFileLines(
+              liveTurnRef.editorFilePath || targetPath,
+              Math.max(1, pRes.firstChangedLine - 4),
+              pRes.firstChangedLine + pRes.addedLines + 5,
+            );
+            toolObservations.push(`[tool_result: edit_file OK (${liveTurnRef.editorFilePath})]\n${around.text}`);
+          } else {
+            stepsLog.push({
+              icon: '⚠',
+              label: `Правка ${targetPath} не совпала (SEARCH не найден)`,
+              ok: false,
+            });
+            toolObservations.push(
+              `[tool_result: edit_file FAILED (${targetPath})]\nБлок SEARCH не совпал с текущим содержимым ${targetPath}. Вызови read_file или search_in_file, чтобы получить точные номера строк и текст, и повтори <edit_file>.`,
+            );
+            needsFollowupTurn = true;
+          }
+        } else if (eb.startLine !== undefined && eb.endLine !== undefined) {
+          const pRes = await this.codeStudio.applyLineRangeEdit(
+            targetPath,
+            eb.startLine,
+            eb.endLine,
+            eb.rawBody,
+            false,
+          );
+          liveTurnRef.editorFilePath = this.codeStudio.getActiveContext()?.filename || targetPath;
+          didModifyCode = true;
+          stepsLog.push({
+            icon: '✦',
+            label: `Правка ${liveTurnRef.editorFilePath} (стр. ${eb.startLine}–${eb.endLine} · +${pRes.addedLines}/-${pRes.removedLines})`,
+            ok: true,
+          });
+          const around = this.codeStudio.readFileLines(
+            liveTurnRef.editorFilePath || targetPath,
+            Math.max(1, eb.startLine - 4),
+            eb.startLine + pRes.addedLines + 4,
+          );
+          toolObservations.push(`[tool_result: edit_file OK (${liveTurnRef.editorFilePath})]\n${around.text}`);
+        }
+      }
+      this.updateChatMessagesView();
+    } else if (!this.codeStudio.isEditorStreaming()) {
+      // 3) Fallback: standalone ```patch SEARCH/REPLACE blocks
+      const hunks = this.extractPatchHunks(answer);
+      if (hunks.length > 0) {
+        liveTurnRef.isPatchTurn = true;
+        const pRes = await this.codeStudio.applySearchReplacePatches(hunks, false);
+        liveTurnRef.editorFilePath = this.codeStudio.getActiveContext()?.filename;
+        if (pRes.applied > 0) {
+          didModifyCode = true;
+          stepsLog.push({
+            icon: '✦',
+            label: `Правка ${liveTurnRef.editorFilePath} (${pRes.applied} бл. · +${pRes.addedLines}/-${pRes.removedLines})`,
+            ok: true,
+          });
+        } else {
+          stepsLog.push({
+            icon: '⚠',
+            label: `Патч не совпал с ${liveTurnRef.editorFilePath}`,
+            ok: false,
+          });
+          toolObservations.push(
+            `[tool_result: patch FAILED]\nФрагмент SEARCH не совпал с файлом ${liveTurnRef.editorFilePath}. Вызови read_file с нужным диапазоном строк и примени точную правку через <edit_file>.`,
+          );
+          needsFollowupTurn = true;
+        }
+        this.updateChatMessagesView();
+      }
+    }
+
+    // 4) Finalize live-streamed new file tab (or create from valid <create_file> / language-tagged fence)
+    if (this.codeStudio.isEditorStreaming()) {
       const cleanCode = parsed.codeBody.trim() || this.codeStudio.getActiveContext()?.code || '';
       const savedPath = await this.codeStudio.finishLiveCodeTab(cleanCode, parsed.explicitFilename);
       liveTurnRef.editorFilePath = savedPath;
       liveTurnRef.editorLines = Math.max(1, cleanCode.split('\n').length);
+      didModifyCode = true;
+      stepsLog.push({ icon: '📄', label: `Создана вкладка ${savedPath} (${liveTurnRef.editorLines} стр.)`, ok: true });
       this.updateChatMessagesView();
-    } else {
-      const blk = this.extractFirstCodeBlock(answer);
-      if (blk) {
-        const rt = this.runtimeFromFenceLang(blk.lang, targetRuntime);
-        const fn = wasAutoFix
-          ? this.codeStudio.getActiveContext()?.filename || this.codeStudio.pickNewFilename(rt, promptHint)
-          : this.codeStudio.pickNewFilename(rt, promptHint, parsed.explicitFilename);
-        await this.codeStudio.beginLiveCodeTab(fn, rt, wasAutoFix);
-        const savedPath = await this.codeStudio.finishLiveCodeTab(blk.code);
-        liveTurnRef.editorFilePath = savedPath;
-        liveTurnRef.editorLines = Math.max(1, blk.code.split('\n').length);
-        this.updateChatMessagesView();
-      } else {
-        // Pure conversational answer (e.g. explanation question) — do not re-run
-        if (wasAutoFix) {
-          this.codeStudio.setAutoFixStatus('failed', '✕ Модель не вернула код/патч для исправления');
-        }
-        return;
-      }
+    } else if (!didModifyCode && parsed.hasFence && !parsed.isPatch && parsed.codeBody.trim().length > 20) {
+      const rt = this.runtimeFromFenceLang(parsed.fenceLang, targetRuntime);
+      const fn = wasAutoFix
+        ? this.codeStudio.getActiveContext()?.filename || this.codeStudio.pickNewFilename(rt, promptHint)
+        : this.codeStudio.pickNewFilename(rt, promptHint, parsed.explicitFilename);
+      await this.codeStudio.beginLiveCodeTab(fn, rt, wasAutoFix);
+      const savedPath = await this.codeStudio.finishLiveCodeTab(parsed.codeBody.trim());
+      liveTurnRef.editorFilePath = savedPath;
+      liveTurnRef.editorLines = Math.max(1, parsed.codeBody.trim().split('\n').length);
+      didModifyCode = true;
+      stepsLog.push({ icon: '📄', label: `Создана вкладка ${savedPath} (${liveTurnRef.editorLines} стр.)`, ok: true });
+      this.updateChatMessagesView();
     }
 
-    if (wasTruncated && !parsed.isClosed) {
+    if (wasTruncated && !parsed.isClosed && didModifyCode) {
       liveTurnRef.truncated = true;
       this.updateChatMessagesView();
       this.codeStudio.setAutoFixStatus(
@@ -1263,97 +1620,207 @@ export class AppUI {
       return;
     }
 
+    // 5) If model only called read_file / search_in_file / list_files (and didn't edit or run yet), hand observations right back!
+    if (needsFollowupTurn && !didModifyCode && !explicitRunRequested) {
+      this.updateChatMessagesView();
+      if (this.agentStepCount >= this.maxAgentSteps || this.autoFixCancelled) {
+        this.codeStudio.setAutoFixStatus('failed', `⚠ Достигнут лимит шагов агента (${this.maxAgentSteps})`);
+        return;
+      }
+      this.agentStepCount += 1;
+      const stepNo = this.agentStepCount;
+      const labelsSummary = stepsLog.map((s) => `${s.icon} ${s.label}`).join(' · ');
+      this.codeStudio.setAutoFixStatus(
+        'testing',
+        `⟳ Агент (шаг ${stepNo}/${this.maxAgentSteps}): изучает файл и готовит правку...`,
+      );
+      await this.runPrompt(
+        toolObservations.join('\n\n') +
+          '\n\nТеперь внеси нужную точечную правку через <edit_file ...> (или вызови ещё один инструмент, если нужно прочитать другие строки).',
+        false,
+        {
+          isAgentStep: true,
+          displayPrompt: `🔧 Шаг агента ${stepNo}/${this.maxAgentSteps}: ${labelsSummary}`,
+        },
+      );
+      return;
+    }
+
+    // 6) Run & Inspect sandbox whenever code was created/modified OR explicitly requested by run_and_inspect!
+    if (!didModifyCode && !explicitRunRequested) {
+      if (wasAutoFix) {
+        this.codeStudio.setAutoFixStatus('failed', '✕ Модель не вернула правку или вызов инструмента');
+      }
+      this.updateChatMessagesView();
+      return;
+    }
+
     if (this.autoFixCancelled) return;
     const ctxNow = this.codeStudio.getActiveContext();
     const fname = ctxNow?.filename || 'code';
     const rt = ctxNow?.runtime || targetRuntime;
+    const captureShot = explicitWantShot || (hasVision && (rt === 'web' || rt === 'rust' || rt === 'python'));
 
     this.codeStudio.setAutoFixStatus(
       'testing',
-      `⟳ Авто-тест ${fname} (${rt === 'rust' ? 'rustc -O + #[test]' : rt})...`,
+      `⟳ Запуск и инспекция ${fname} (${rt === 'rust' ? 'rustc -O + #[test]' : rt})...`,
     );
-    const runRes = await this.codeStudio.runActiveCode();
+    const runRes = await this.codeStudio.runActiveCode({ captureScreenshot: captureShot });
     if (runRes.aborted || this.autoFixCancelled) {
       this.codeStudio.setAutoFixStatus(null);
       return;
     }
 
-    if (runRes.ok) {
-      const tries = this.autoFixAttempt;
-      this.autoFixAttempt = 0;
-      const prevNote = runRes.artifactsCount > 0 ? ` · превью: ${runRes.artifactsCount}` : '';
-      const passMsg =
-        tries > 0
-          ? `✓ Ошибка исправлена и авто-тест пройден (${tries}/${this.maxAutoFixAttempts}) · ${runRes.durationMs} мс${prevNote}`
-          : `✓ Авто-тест пройден · ${runRes.durationMs} мс${prevNote}`;
-      this.codeStudio.setAutoFixStatus('passed', passMsg);
-      return;
-    }
-
-    if (!autoFixOn) {
-      this.codeStudio.setAutoFixStatus(
-        'failed',
-        `✕ Тест завершился с ошибкой (код ${runRes.exitCode}) · авто-фикс выключен`,
-      );
-      return;
-    }
-
-    if (this.autoFixAttempt >= this.maxAutoFixAttempts) {
-      this.codeStudio.setAutoFixStatus(
-        'failed',
-        `✕ Ошибка сохраняется после ${this.maxAutoFixAttempts} попыток авто-фикса (код ${runRes.exitCode})`,
-      );
-      return;
-    }
-
-    this.autoFixAttempt += 1;
-    const attempt = this.autoFixAttempt;
-    const errClean = runRes.errorSummary.trim().slice(0, 2400) || `Код возврата: ${runRes.exitCode}`;
-    this.codeStudio.setAutoFixStatus(
-      'fixing',
-      `⟳ Авто-фикс (${attempt}/${this.maxAutoFixAttempts}): найдена ошибка, модель исправляет ${fname}...`,
+    const telemetryTxt = runRes.telemetry ? this.codeStudio.formatTelemetrySummary(runRes.telemetry) : '';
+    const zeroCanvas = Boolean(runRes.telemetry?.canvases.some((c) => c.width === 0 || c.height === 0));
+    const blankCanvas = Boolean(
+      runRes.telemetry?.canvases.length &&
+        runRes.telemetry.canvases.every((c) => c.width > 0 && c.nonBgPct < 0.25 && c.distinctColors <= 2),
     );
+    const c0 = runRes.telemetry?.canvases?.[0];
+    const runBadgeDetail = c0
+      ? `${c0.width}×${c0.height} · ${c0.nonBgPct}% · ${runRes.telemetry?.rafFrames ?? 0} fps`
+      : `${runRes.durationMs} мс${runRes.artifactsCount > 0 ? ` · превью: ${runRes.artifactsCount}` : ''}`;
 
-    const apiPrompt = [
-      `Автоматический запуск и тестирование файла \`${fname}\` (язык: ${rt}) завершились с ошибкой (код ${runRes.exitCode}, попытка авто-исправления ${attempt}/${this.maxAutoFixAttempts}).`,
-      `Проанализируй диагностику ниже, найди причину и исправь её.`,
-      `Верни ТОЛЬКО точечную правку в блоке \`\`\`patch формата <<<<<<< SEARCH / ======= / >>>>>>> REPLACE с точными строками из текущего файла (или полный исправленный файл в \`\`\`${rt === 'web' ? 'html' : rt}, если нужно перестроить структуру).`,
-      '',
-      'Вывод компилятора / тестов / ошибки:',
-      '```',
-      errClean,
-      '```',
-    ].join('\n');
-
-    const shortErr = errClean
-      .split('\n')
-      .map((l) => l.trimEnd())
-      .filter(Boolean)
-      .slice(0, 4)
-      .join('\n')
-      .slice(0, 260);
-
-    await this.runPrompt(apiPrompt, false, {
-      isAutoFix: true,
-      displayPrompt: `🛠 Авто-тест → Авто-фикс (${attempt}/${this.maxAutoFixAttempts} · ${fname}, код ${runRes.exitCode}):\n${shortErr}`,
+    stepsLog.push({
+      icon: runRes.ok && !zeroCanvas ? '👁' : '✕',
+      label: `Инспекция ${fname} · ${runRes.ok && !zeroCanvas ? 'OK' : `код ${runRes.exitCode}`}`,
+      detail: runBadgeDetail,
+      ok: runRes.ok && !zeroCanvas,
+      screenshot: explicitRunRequested || !runRes.ok || zeroCanvas || blankCanvas ? runRes.screenshotDataUrl : null,
     });
+    this.updateChatMessagesView();
+
+    const runOk = runRes.ok && !zeroCanvas;
+
+    // Build rich observation if model explicitly asked for run_and_inspect OR if an error/blank-canvas happened!
+    if (explicitRunRequested || !runOk || needsFollowupTurn) {
+      if (runOk && !explicitRunRequested && !needsFollowupTurn) {
+        // clean pass!
+      } else {
+        const shouldContinue =
+          (explicitRunRequested || needsFollowupTurn || (autoFixOn && !runOk)) &&
+          this.agentStepCount < this.maxAgentSteps &&
+          !this.autoFixCancelled;
+
+        if (!shouldContinue) {
+          if (!runOk) {
+            this.codeStudio.setAutoFixStatus(
+              'failed',
+              autoFixOn
+                ? `✕ Ошибка сохраняется после ${this.agentStepCount} шагов агента (код ${runRes.exitCode})`
+                : `✕ Тест завершился с ошибкой (код ${runRes.exitCode}) · авто-фикс выключен`,
+            );
+          } else {
+            this.codeStudio.setAutoFixStatus('passed', `✓ Проверено · ${runBadgeDetail}`);
+          }
+          return;
+        }
+
+        // Automatically attach exact numbered lines around any reported line number!
+        let nearErrorCode = '';
+        const errTxt = runRes.errorSummary.trim();
+        const lineHit = errTxt.match(/(?:line\s+|:\s*)(\d{1,5})/i);
+        if (lineHit) {
+          const ln = parseInt(lineHit[1], 10);
+          if (Number.isFinite(ln) && ln > 0) {
+            const snippet = this.codeStudio.readFileLines(fname, Math.max(1, ln - 14), ln + 14);
+            if (snippet.ok) {
+              nearErrorCode = `\n\nТочные строки рядом со строкой ${ln} в ${fname}:\n${snippet.text}`;
+            }
+          }
+        }
+
+        const obsParts: string[] = [
+          ...toolObservations,
+          `[tool_result: run_and_inspect (${fname}, ${rt})]`,
+          `Статус: ${runOk ? 'УСПЕХ (код 0)' : `ОШИБКА (код ${runRes.exitCode})`}`,
+          `Время: ${runRes.durationMs} мс`,
+        ];
+        if (errTxt) obsParts.push(`Ошибки:\n${errTxt.slice(0, 2200)}`);
+        if (runRes.stdout.trim()) obsParts.push(`STDOUT:\n${runRes.stdout.trim().slice(-1000)}`);
+        if (runRes.consoleLogs?.trim()) obsParts.push(`Console:\n${runRes.consoleLogs.trim().slice(-600)}`);
+        if (telemetryTxt) obsParts.push(`Живая телеметрия окна превью:\n${telemetryTxt}`);
+        if (blankCanvas) {
+          obsParts.push(
+            '⚠ Внимание: canvas имеет размеры, но заполнен почти одним фоновым цветом (возможно, ничего не рисуется до клика или сломана отрисовка). Проверь приложенный скриншот!',
+          );
+        }
+        if (nearErrorCode) obsParts.push(nearErrorCode);
+
+        followupScreenshot = hasVision ? runRes.screenshotDataUrl || null : null;
+        if (followupScreenshot) {
+          obsParts.push('К этому сообщению приложен реальный скриншот текущего окна превью — посмотри на него визуально!');
+        }
+
+        if (!runOk) {
+          obsParts.push(
+            `\nИсправь причину ошибки точечной правкой через <edit_file path="${fname}"> (или сначала прочти нужные строки через read_file). НЕ переписывай весь файл заново, если достаточно точечной правки!`,
+          );
+        } else {
+          obsParts.push(
+            '\nПроанализируй результат и скриншот: если всё работает и выглядит корректно — просто кратко отчитайся пользователю (без лишних вызовов инструментов). Если заметил дефект — исправь через <edit_file>.',
+          );
+        }
+
+        this.agentStepCount += 1;
+        const stepNo = this.agentStepCount;
+        this.codeStudio.setAutoFixStatus(
+          runOk ? 'testing' : 'fixing',
+          runOk
+            ? `👁 Агент (${stepNo}/${this.maxAgentSteps}): проверяет результат${followupScreenshot ? ' и скриншот превью' : ''}...`
+            : `⟳ Авто-фикс (${stepNo}/${this.maxAgentSteps}): ошибка + телеметрия переданы модели...`,
+        );
+
+        const shortDiag = errTxt
+          ? errTxt.split('\n').filter(Boolean).slice(0, 3).join('\n').slice(0, 220)
+          : runBadgeDetail;
+
+        await this.runPrompt(obsParts.join('\n'), false, {
+          isAutoFix: !runOk,
+          isAgentStep: true,
+          attachImageDataUrl: followupScreenshot,
+          displayPrompt: runOk
+            ? `👁 Результат инспекции ${fname} (${runBadgeDetail})${followupScreenshot ? ' + скриншот' : ''}`
+            : `🛠 Авто-фикс (${stepNo}/${this.maxAgentSteps} · ${fname}, код ${runRes.exitCode}):\n${shortDiag}`,
+        });
+        return;
+      }
+    }
+
+    // Clean pass!
+    const stepsDone = this.agentStepCount;
+    this.agentStepCount = 0;
+    this.autoFixAttempt = 0;
+    const passMsg =
+      stepsDone > 0
+        ? `✓ Проверено и исправлено (${stepsDone} шаг.) · ${runBadgeDetail}`
+        : `✓ Авто-тест пройден · ${runBadgeDetail}`;
+    this.codeStudio.setAutoFixStatus('passed', passMsg);
   }
 
   private async runPrompt(
     prompt: string,
     isRerun = false,
-    options?: { isAutoFix?: boolean; displayPrompt?: string },
+    options?: {
+      isAutoFix?: boolean;
+      isAgentStep?: boolean;
+      displayPrompt?: string;
+      attachImageDataUrl?: string | null;
+    },
   ): Promise<void> {
     const cleanPrompt = prompt.trim();
-    const attachedImg = this.pendingImageDataUrl;
-    const attachedVis = this.pendingVisionInfo;
+    const attachedImg = options?.attachImageDataUrl ?? this.pendingImageDataUrl;
+    const attachedVis = options?.attachImageDataUrl ? null : this.pendingVisionInfo;
     if (!cleanPrompt && !attachedImg) return;
     const effectivePrompt = cleanPrompt || 'Подробно проанализируй и опиши это изображение.';
     const displayPromptText = options?.displayPrompt?.trim() || effectivePrompt;
     const isAutoFixTurn = Boolean(options?.isAutoFix);
+    const isAgentStepTurn = Boolean(options?.isAgentStep) || isAutoFixTurn;
 
-    if (!isAutoFixTurn) {
+    if (!isAgentStepTurn) {
       this.autoFixAttempt = 0;
+      this.agentStepCount = 0;
       this.autoFixCancelled = false;
       this.codeStudio?.setAutoFixStatus(null);
     }
@@ -1398,18 +1865,22 @@ export class AppUI {
       this.chatHistory.pop();
     }
 
-    const historyLimit = genOriginMode === 'code' ? 5 : 8;
+    const historyLimit = genOriginMode === 'code' ? 10 : 8;
+    const recentSlice = completedPrior.slice(-historyLimit);
     const historyPayload = this.memoryEnabled
-      ? completedPrior.slice(-historyLimit).map((t) => {
+      ? recentSlice.map((t, idx) => {
+          const isRecentAgentStep = idx >= recentSlice.length - 4 && Boolean(t.isAgentStep);
+          const rawUserPrompt = t.apiPrompt || t.prompt;
+          const userOut = isRecentAgentStep ? rawUserPrompt.slice(0, 18000) : rawUserPrompt.slice(0, 1200);
           if (genOriginMode === 'code' && t.editorFilePath && t.fullAnswer.length > 600) {
             const p = this.parseStreamingCodeResponse(t.fullAnswer);
             const note = p.isPatch
               ? `[Применена точечная правка в ${t.editorFilePath}]`
               : `[Код записан во вкладку ${t.editorFilePath} (${t.editorLines ?? p.lineCount} стр.)]`;
-            const summary = [p.proseBefore, note, p.proseAfter].filter(Boolean).join('\n').slice(0, 900);
-            return { prompt: t.prompt.slice(0, 800), answer: summary };
+            const summary = [p.proseBefore, note, p.proseAfter].filter(Boolean).join('\n').slice(0, 1200);
+            return { prompt: userOut, answer: summary };
           }
-          return { prompt: t.prompt, answer: t.fullAnswer };
+          return { prompt: userOut, answer: t.fullAnswer.slice(0, 6000) };
         })
       : [];
 
@@ -1453,6 +1924,7 @@ export class AppUI {
     // Instant 0ms feedback in Chat, 3D Summit Platform, 3D Memory Stack, and 3D Tower!
     const liveTurn = {
       prompt: displayPromptText,
+      apiPrompt: effectivePrompt,
       imageDataUrl: attachedImg,
       tokens: [] as string[],
       fullAnswer: '',
@@ -1466,10 +1938,18 @@ export class AppUI {
       tokPerSec: undefined as number | undefined,
       codeRuntime: genOriginMode === 'code' ? activeCodeRuntime : undefined,
       isAutoFix: isAutoFixTurn,
+      isAgentStep: isAgentStepTurn,
       editorFilePath: undefined as string | undefined,
       editorLines: undefined as number | undefined,
       isPatchTurn: false,
       truncated: false,
+      toolSteps: [] as Array<{
+        icon: string;
+        label: string;
+        detail?: string;
+        ok?: boolean;
+        screenshot?: string | null;
+      }>,
     };
     this.chatHistory.push(liveTurn);
     if (this.chatHistory.length > 24) this.chatHistory.shift();
@@ -1508,8 +1988,7 @@ export class AppUI {
       const codeSys = this.buildCodeSystemPrompt(
         activeCodeRuntime,
         fname,
-        codeCtx?.code || '',
-        this.attachCodeContext || isAutoFixTurn,
+        this.attachCodeContext || isAgentStepTurn,
       );
       effSystemPrompt = (effSystemPrompt ? `${effSystemPrompt}\n\n` : '') + codeSys;
       effMaxTokens = Math.max(this.maxNewTokens, 8192);
@@ -1578,7 +2057,7 @@ export class AppUI {
         }
       } else if (parsed.hasFence && parsed.isPatch) {
         liveTurn.isPatchTurn = true;
-        liveTurn.editorFilePath = codeCtx?.filename || liveTurn.editorFilePath;
+        liveTurn.editorFilePath = parsed.explicitFilename || codeCtx?.filename || liveTurn.editorFilePath;
         liveTurn.editorLines = parsed.lineCount;
         this.genStageLabel = `Правка ${liveTurn.editorFilePath || 'файла'}`;
         const lineEl = document.getElementById('ag-live-editor-lines');
@@ -1586,6 +2065,13 @@ export class AppUI {
           lineEl.textContent = `${parsed.lineCount} стр.${rateStr ? ` · ${rateStr}` : ''}`;
         } else {
           lastChatPhaseKey = 'patch_stream';
+          this.updateChatMessagesView();
+        }
+        return;
+      } else if (parsed.isToolOnly) {
+        this.genStageLabel = 'Вызов инструмента IDE';
+        if (lastChatPhaseKey !== 'tool_stream') {
+          lastChatPhaseKey = 'tool_stream';
           this.updateChatMessagesView();
         }
         return;
@@ -2635,6 +3121,17 @@ export class AppUI {
                 <span class="ag-thinking-text" id="ag-live-thinking-text">${this.escapeHtml(liveTxt)}</span>
               </div>
             `;
+          } else if (parsed.isToolOnly) {
+            const proseHtml = parsed.cleanProse
+              ? `<div class="chat-code-prose">${this.escapeHtml(parsed.cleanProse)}</div>`
+              : '';
+            botBody = `
+              ${proseHtml}
+              <div class="chat-tool-pill is-live">
+                <span class="gen-spinner sm"></span>
+                <span>Выполняет инструмент IDE (чтение / поиск / инспекция превью)...</span>
+              </div>
+            `;
           } else if (parsed.hasFence) {
             const fname = turn.editorFilePath || (parsed.isPatch ? 'текущий файл' : 'новая вкладка...');
             const proseHtml = parsed.proseBefore
@@ -2650,7 +3147,7 @@ export class AppUI {
                 <div class="chat-file-card-main">
                   <span class="gen-spinner sm"></span>
                   <div class="chat-file-meta">
-                    <div class="chat-file-name">${parsed.isPatch ? 'Готовит правку' : 'Пишет в редакторе'} · ${this.escapeHtml(fname)}</div>
+                    <div class="chat-file-name">${parsed.isPatch ? 'Готовит точечную правку' : 'Пишет в редакторе'} · ${this.escapeHtml(fname)}</div>
                     <div class="chat-file-sub">${rtLabel} · <span id="ag-live-editor-lines">${parsed.lineCount} стр.</span></div>
                   </div>
                 </div>
@@ -2658,7 +3155,7 @@ export class AppUI {
               ${afterHtml}
             `;
           } else {
-            botBody = `<span>${this.escapeHtml(parsed.proseBefore || turn.fullAnswer)}</span><span class="live-caret">▍</span>`;
+            botBody = `<span>${this.escapeHtml(parsed.cleanProse || turn.fullAnswer)}</span><span class="live-caret">▍</span>`;
           }
         } else {
           const hunks = this.extractPatchHunks(turn.fullAnswer || '');
@@ -2668,6 +3165,25 @@ export class AppUI {
           const proseAfterHtml = parsed.proseAfter
             ? `<div class="chat-code-prose">${this.escapeHtml(parsed.proseAfter)}</div>`
             : '';
+          const toolStepsHtml =
+            turn.toolSteps && turn.toolSteps.length > 0
+              ? `<div class="chat-tool-steps">${turn.toolSteps
+                  .map(
+                    (ts) => `
+                      <div class="chat-tool-pill ${ts.ok === false ? 'err' : 'ok'}">
+                        <span>${this.escapeHtml(ts.icon)}</span>
+                        <span class="chat-tool-lbl">${this.escapeHtml(ts.label)}</span>
+                        ${ts.detail ? `<span class="chat-tool-det">${this.escapeHtml(ts.detail)}</span>` : ''}
+                      </div>
+                      ${
+                        ts.screenshot
+                          ? `<div class="chat-tool-shot-wrap"><img src="${ts.screenshot}" class="chat-tool-shot" alt="Скриншот превью для Vision" /></div>`
+                          : ''
+                      }
+                    `,
+                  )
+                  .join('')}</div>`
+              : '';
 
           if (hunks.length > 0) {
             const pIdx = this.chatPatchBlocks.length;
@@ -2697,6 +3213,24 @@ export class AppUI {
                 </div>
                 <div class="chat-diff-body">${diffHtml}</div>
               </div>
+              ${toolStepsHtml}
+              ${proseAfterHtml}
+            `;
+          } else if (parsed.editBlocks.length > 0) {
+            const fname = turn.editorFilePath || parsed.editBlocks[0].path || 'файл';
+            botBody = `
+              ${proseBeforeHtml}
+              <div class="chat-file-card" data-focus-file="${this.escapeAttr(fname)}" title="Открыть ${this.escapeAttr(fname)}">
+                <div class="chat-file-card-main">
+                  <span class="chat-file-ico">✦</span>
+                  <div class="chat-file-meta">
+                    <div class="chat-file-name">${this.escapeHtml(fname)}</div>
+                    <div class="chat-file-sub">${rtLabel} · точечная правка применена</div>
+                  </div>
+                  <span class="chat-file-open">Открыть ↗</span>
+                </div>
+              </div>
+              ${toolStepsHtml}
               ${proseAfterHtml}
             `;
           } else if (parsed.hasFence || turn.editorFilePath) {
@@ -2718,10 +3252,13 @@ export class AppUI {
                 </div>
                 ${truncBar}
               </div>
+              ${toolStepsHtml}
               ${proseAfterHtml}
             `;
+          } else if (toolStepsHtml) {
+            botBody = `${parsed.cleanProse ? `<div class="chat-code-prose">${this.escapeHtml(parsed.cleanProse)}</div>` : ''}${toolStepsHtml}`;
           } else {
-            botBody = this.formatChatAnswerHtml(turn.fullAnswer || '…');
+            botBody = this.formatChatAnswerHtml(parsed.cleanProse || turn.fullAnswer || '…');
           }
         }
       } else if (turn.isStreaming) {
@@ -2767,10 +3304,17 @@ export class AppUI {
         ? `<div class="ag-turn-error">${this.escapeHtml(turn.errorMessage)}</div>`
         : '';
 
+      const isSystemStep = Boolean(turn.isAutoFix || turn.isAgentStep);
+      const userRoleLbl = turn.isAutoFix
+        ? '🛠 Авто-тест / Песочница'
+        : turn.isAgentStep
+          ? `🔧 Инструмент IDE${turn.imageDataUrl ? ' · 👁 Vision' : ''}`
+          : `Вы${turn.imageDataUrl ? ' · 🖼 Vision' : ''}`;
+
       return `
-        <div class="ag-turn ${turn.isAutoFix ? 'is-autofix' : ''}">
-          <div class="ag-role user ${turn.isAutoFix ? 'autofix' : ''}"><span>${turn.isAutoFix ? '🛠 Авто-тест / Песочница' : `Вы${turn.imageDataUrl ? ' · 🖼 Vision' : ''}`}</span></div>
-          <div class="ag-user-msg ${turn.isAutoFix ? 'autofix' : ''}">${imgThumbHtml}${this.escapeHtml(turn.prompt)}</div>
+        <div class="ag-turn ${isSystemStep ? 'is-autofix' : ''}">
+          <div class="ag-role user ${isSystemStep ? 'autofix' : ''}"><span>${userRoleLbl}</span></div>
+          <div class="ag-user-msg ${isSystemStep ? 'autofix' : ''}">${imgThumbHtml}${this.escapeHtml(turn.prompt)}</div>
           <div class="ag-role assistant ${turn.isFault ? 'fault' : ''}">
             <span>DK NEURO</span>
             ${turn.faultName ? `<span>⚡ ${this.escapeHtml(turn.faultName)}</span>` : roleMetaHtml}

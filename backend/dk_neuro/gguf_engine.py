@@ -827,7 +827,7 @@ class GGUFNativeBackend:
 
         mem_spans_meta: List[Dict[str, Any]] = []
         if history:
-            for t_idx, turn in enumerate(history[-8:]):
+            for t_idx, turn in enumerate(history[-16:]):
                 p_txt = (turn.get("prompt") or "").strip()
                 a_txt = (turn.get("answer") or "").strip()
                 if not p_txt and not a_txt:

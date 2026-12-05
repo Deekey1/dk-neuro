@@ -26,15 +26,39 @@ export interface PatchApplyResult {
   firstChangedLine: number;
 }
 
+export interface PreviewCanvasStats {
+  id: string;
+  width: number;
+  height: number;
+  cssWidth: number;
+  cssHeight: number;
+  nonBgPct: number;
+  distinctColors: number;
+  meanLuma: number;
+}
+
+export interface PreviewProbeTelemetry {
+  viewport: { width: number; height: number };
+  rafFrames: number;
+  canvases: PreviewCanvasStats[];
+  controls: string[];
+  bodyText: string;
+  screenshotDataUrl?: string | null;
+}
+
 export interface SandboxRunSummary {
   ok: boolean;
   exitCode: number;
   errorSummary: string;
   stdout: string;
+  consoleLogs?: string;
   artifactsCount: number;
+  artifactPaths?: string[];
   durationMs: number;
   runtime: SandboxRuntime;
   aborted?: boolean;
+  telemetry?: PreviewProbeTelemetry | null;
+  screenshotDataUrl?: string | null;
 }
 
 export type AutoFixStatusKind = 'testing' | 'fixing' | 'passed' | 'failed';
@@ -88,7 +112,10 @@ export class CodeStudioPanel {
   private iframeRunSeq = 0;
   private activeIframeRunToken = 0;
   private iframeCapturedErrors: string[] = [];
+  private iframeCapturedLogs: string[] = [];
   private iframeWaitTimer: number | null = null;
+  private pendingProbeResolve: ((probe: PreviewProbeTelemetry | null) => void) | null = null;
+  private lastPreviewTelemetry: PreviewProbeTelemetry | null = null;
   private autoFixEnabled = true;
   private autoFixStatus: { kind: AutoFixStatusKind; text: string } | null = null;
   private undoStack: Array<{ path: string; prevCode: string; label: string }> = [];
@@ -323,6 +350,266 @@ export class CodeStudioPanel {
     this.isDirty = false;
     this.callbacks.onActiveFileChanged?.(this.activePath, this.runtime);
     this.render();
+  }
+
+  private getFileContentByPath(path?: string): { path: string; content: string } | null {
+    const target = (path || this.activePath || '').trim();
+    if (!target) return null;
+    if (target === this.activePath) {
+      return { path: this.activePath, content: this.editorContent };
+    }
+    const found = this.files.find((f) => !f.is_binary && f.path === target);
+    if (!found) return null;
+    return { path: found.path, content: found.content || '' };
+  }
+
+  public formatTelemetrySummary(probe: PreviewProbeTelemetry | null | undefined): string {
+    if (!probe) return 'Превью ещё не запускалось.';
+    const parts: string[] = [
+      `Viewport: ${probe.viewport.width}×${probe.viewport.height}`,
+      `RAF-кадров за ~1с: ${probe.rafFrames}`,
+    ];
+    if (probe.canvases.length > 0) {
+      for (const c of probe.canvases) {
+        const blankFlag =
+          c.width === 0 || c.height === 0
+            ? '⚠ НУЛЕВОЙ РАЗМЕР!'
+            : c.nonBgPct < 0.3 && c.distinctColors <= 2
+              ? '⚠ ПОЧТИ ПУСТОЙ/ОДНОТОННЫЙ!'
+              : '✓ отрисовка активна';
+        parts.push(
+          `Canvas ${c.id ? '#' + c.id : '(unnamed)'}: ${c.width}×${c.height} px (CSS ${c.cssWidth}×${c.cssHeight}), заполнено=${c.nonBgPct.toFixed(1)}%, цветов=${c.distinctColors}, яркость=${c.meanLuma} (${blankFlag})`,
+        );
+      }
+    } else {
+      parts.push('Canvas элементов: 0');
+    }
+    if (probe.controls.length > 0) {
+      parts.push(`UI-элементы: ${probe.controls.slice(0, 14).join(', ')}`);
+    }
+    if (probe.bodyText) {
+      parts.push(`Текст в окне: ${probe.bodyText.slice(0, 220)}`);
+    }
+    return parts.join('\n');
+  }
+
+  public getWorkspaceOverview(): string {
+    const textFiles = this.files.filter((f) => !f.is_binary);
+    const fileLines = textFiles.map((f) => {
+      const content = f.path === this.activePath ? this.editorContent : f.content || '';
+      const cnt = content ? content.split('\n').length : 0;
+      const mark = f.path === this.activePath ? ' [АКТИВНАЯ ВКЛАДКА]' : '';
+      return `- ${f.path} (${cnt} стр., ${content.length} симв.)${mark}`;
+    });
+    const out: string[] = [
+      '=== СОСТОЯНИЕ РАБОЧЕЙ ОБЛАСТИ И ОКНА ПРЕВЬЮ ===',
+      `Активный язык: ${this.runtime} | Активный файл: ${this.activePath}`,
+      'Файлы в песочнице:',
+      ...(fileLines.length > 0 ? fileLines : ['- (нет файлов)']),
+    ];
+    if (this.lastExitCode !== null) {
+      out.push(`Последний запуск: код ${this.lastExitCode} (${this.lastDurationMs ?? 0} мс)`);
+    }
+    if (this.lastErrorLog.trim()) {
+      out.push(`Последние ошибки консоли:\n${this.lastErrorLog.trim().slice(-900)}`);
+    }
+    if (this.lastPreviewTelemetry) {
+      out.push(`Живое состояние окна превью:\n${this.formatTelemetrySummary(this.lastPreviewTelemetry)}`);
+    }
+    if (this.artifacts.length > 0) {
+      out.push(`Артефакты превью: ${this.artifacts.map((a) => `${a.path} (${a.kind})`).join(', ')}`);
+    }
+    return out.join('\n');
+  }
+
+  public getFileOutline(path?: string): string {
+    const rec = this.getFileContentByPath(path);
+    if (!rec) return '(файл не найден)';
+    const lines = rec.content.split('\n');
+    const total = lines.length;
+    const fmt = (idx0: number) => `${String(idx0 + 1).padStart(4, ' ')} | ${lines[idx0]}`;
+
+    // Full numbered listing for compact/medium files (zero truncation!)
+    if (total <= 180 && rec.content.length <= 16000) {
+      return `Файл ${rec.path} (ПОЛНОСТЬЮ, ${total} стр.):\n` + lines.map((_, i) => fmt(i)).join('\n');
+    }
+
+    // For larger files (>180 lines): NEVER silently chop in half — show head + exact structural landmarks + tail + instruct read_file!
+    const headEnd = Math.min(55, total);
+    const tailStart = Math.max(headEnd, total - 35);
+    const landmarks: string[] = [];
+    const landmarkRe =
+      /^\s*(?:async\s+)?(?:function\s+\w+|class\s+\w+|const\s+\w+\s*=\s*(?:async\s*)?\(|def\s+\w+|fn\s+\w+|struct\s+\w+|impl\b|#\[test\]|window\.addEventListener|document\.getElementById|canvas\.addEventListener|<script|<style|\/\/\s*===|#\s*===)/;
+    for (let i = headEnd; i < tailStart; i++) {
+      if (landmarkRe.test(lines[i])) {
+        landmarks.push(fmt(i));
+      }
+    }
+
+    const sections: string[] = [
+      `Файл ${rec.path} (ВСЕГО ${total} стр. — показан обзор; чтобы увидеть точные строки середины, вызови инструмент read_file с start_line и end_line!):`,
+      `--- Начало (стр. 1–${headEnd}) ---`,
+      ...lines.slice(0, headEnd).map((_, i) => fmt(i)),
+      `--- ... пропущено стр. ${headEnd + 1}–${tailStart} (читай через read_file / search_in_file) ---`,
+    ];
+    if (landmarks.length > 0) {
+      sections.push('Ключевые функции и блоки в середине файла:', ...landmarks.slice(0, 45));
+    }
+    sections.push(
+      `--- Конец (стр. ${tailStart + 1}–${total}) ---`,
+      ...lines.slice(tailStart).map((_, k) => fmt(tailStart + k)),
+    );
+    return sections.join('\n');
+  }
+
+  public readFileLines(
+    path: string,
+    startLine = 1,
+    endLine = 220,
+  ): {
+    ok: boolean;
+    path: string;
+    totalLines: number;
+    startLine: number;
+    endLine: number;
+    text: string;
+    error?: string;
+  } {
+    const rec = this.getFileContentByPath(path || this.activePath);
+    if (!rec) {
+      return {
+        ok: false,
+        path: path || this.activePath,
+        totalLines: 0,
+        startLine: 1,
+        endLine: 1,
+        text: '',
+        error: `Файл "${path}" не найден. Доступные файлы: ${this.getFileNames().join(', ')}`,
+      };
+    }
+    const lines = rec.content.split('\n');
+    const total = lines.length;
+    const s = Math.max(1, Math.min(total, Math.floor(startLine || 1)));
+    const maxSpan = 320;
+    const e = Math.max(s, Math.min(total, Math.floor(endLine || s + 200), s + maxSpan - 1));
+    const numbered = lines
+      .slice(s - 1, e)
+      .map((l, idx) => `${String(s + idx).padStart(4, ' ')} | ${l}`)
+      .join('\n');
+    const moreHint =
+      e < total ? `\n[... далее строки ${e + 1}–${total} из ${total}; вызови read_file чтобы прочитать дальше]` : `\n[Конец файла, всего ${total} стр.]`;
+    return {
+      ok: true,
+      path: rec.path,
+      totalLines: total,
+      startLine: s,
+      endLine: e,
+      text: `Файл ${rec.path} (строки ${s}–${e} из ${total}):\n${numbered}${moreHint}`,
+    };
+  }
+
+  public searchInFile(
+    path: string,
+    query: string,
+  ): { ok: boolean; matchCount: number; text: string } {
+    const rec = this.getFileContentByPath(path || this.activePath);
+    if (!rec) {
+      return {
+        ok: false,
+        matchCount: 0,
+        text: `Файл "${path}" не найден. Доступные: ${this.getFileNames().join(', ')}`,
+      };
+    }
+    const q = (query || '').trim();
+    if (!q) return { ok: false, matchCount: 0, text: 'Пустой поисковый запрос.' };
+    const lines = rec.content.split('\n');
+    const qLow = q.toLowerCase();
+    const hits: string[] = [];
+    let count = 0;
+    for (let i = 0; i < lines.length; i++) {
+      if (lines[i].toLowerCase().includes(qLow)) {
+        count++;
+        if (hits.length < 25) {
+          const from = Math.max(0, i - 1);
+          const to = Math.min(lines.length - 1, i + 1);
+          const block = lines
+            .slice(from, to + 1)
+            .map((l, k) => `${String(from + k + 1).padStart(4, ' ')}${from + k === i ? ' > ' : ' | '}${l}`)
+            .join('\n');
+          hits.push(block);
+        }
+      }
+    }
+    if (count === 0) {
+      return { ok: true, matchCount: 0, text: `Совпадений для "${q}" в ${rec.path} не найдено.` };
+    }
+    return {
+      ok: true,
+      matchCount: count,
+      text: `Найдено ${count} совпадений "${q}" в ${rec.path}:\n${hits.join('\n---\n')}`,
+    };
+  }
+
+  public async applyLineRangeEdit(
+    path: string,
+    startLine: number,
+    endLine: number,
+    replacement: string,
+    autoRun = false,
+  ): Promise<PatchApplyResult> {
+    if (!this.sessionId) {
+      await this.ensureInitialized(this.runtime, false);
+    }
+    if (!this.sessionId) {
+      return { applied: 0, failed: 1, addedLines: 0, removedLines: 0, firstChangedLine: 1 };
+    }
+    if (path && path !== this.activePath) {
+      await this.focusFileTab(path);
+    }
+    const original = this.editorContent;
+    const docLines = original.split('\n');
+    const total = docLines.length;
+    const s = Math.max(1, Math.min(total + 1, Math.floor(startLine)));
+    const e = Math.max(s - 1, Math.min(total, Math.floor(endLine)));
+    const removed = Math.max(0, e - s + 1);
+    const repLines = replacement.replace(/\r\n/g, '\n').split('\n');
+    docLines.splice(s - 1, removed, ...repLines);
+    const updated = docLines.join('\n');
+
+    this.pushUndo(this.activePath, original, `правка стр. ${s}–${e}`);
+    this.editorContent = updated;
+    this.isDirty = false;
+    this.patchBannerText = `✦ Правка ${this.activePath} (стр. ${s}–${e} · +${repLines.length} / -${removed} стр.)`;
+    await saveSandboxFile(this.sessionId, this.activePath, updated);
+    const listed = await listSandboxFiles(this.sessionId);
+    this.files = listed.files;
+    this.render();
+    this.scrollEditorToLine(s);
+    this.flashPatchedEditor();
+    if (autoRun) {
+      await this.runActiveCode();
+    }
+    return {
+      applied: 1,
+      failed: 0,
+      addedLines: repLines.length,
+      removedLines: removed,
+      firstChangedLine: s,
+    };
+  }
+
+  public async applySearchReplaceToFile(
+    path: string,
+    hunks: PatchHunk[],
+    autoRun = false,
+  ): Promise<PatchApplyResult> {
+    if (path && path !== this.activePath) {
+      const exists = this.files.some((f) => !f.is_binary && f.path === path);
+      if (exists) {
+        await this.focusFileTab(path);
+      }
+    }
+    return this.applySearchReplacePatches(hunks, autoRun);
   }
 
   public setAutoFixStatus(kind: AutoFixStatusKind | null, text = ''): void {
@@ -609,6 +896,16 @@ export class CodeStudioPanel {
       if (typeof d.runToken === 'number' && d.runToken !== this.activeIframeRunToken) {
         return;
       }
+      if (d.level === 'probe') {
+        const probe = (d.probe || null) as PreviewProbeTelemetry | null;
+        this.lastPreviewTelemetry = probe;
+        if (this.pendingProbeResolve) {
+          const fn = this.pendingProbeResolve;
+          this.pendingProbeResolve = null;
+          fn(probe);
+        }
+        return;
+      }
       if (d.level === 'error') {
         const msg = `${d.text}\n`;
         this.iframeCapturedErrors.push(String(d.text));
@@ -616,9 +913,70 @@ export class CodeStudioPanel {
         this.lastErrorLog += msg;
         this.lastExitCode = 1;
       } else if (d.level === 'log') {
+        this.iframeCapturedLogs.push(String(d.text));
+        if (this.iframeCapturedLogs.length > 40) this.iframeCapturedLogs.shift();
         this.consoleEntries.push({ kind: 'stdout', text: `${d.text}\n` });
       }
       this.renderConsoleOnly();
+    });
+  }
+
+  public async probeIframePreview(wantImage = false): Promise<PreviewProbeTelemetry | null> {
+    const ifr = document.getElementById('cs-live-iframe') as HTMLIFrameElement | null;
+    if (!ifr || !ifr.contentWindow) return null;
+    return new Promise<PreviewProbeTelemetry | null>((resolve) => {
+      let settled = false;
+      const done = (val: PreviewProbeTelemetry | null) => {
+        if (settled) return;
+        settled = true;
+        if (this.pendingProbeResolve === done) this.pendingProbeResolve = null;
+        resolve(val);
+      };
+      this.pendingProbeResolve = done;
+      try {
+        ifr.contentWindow!.postMessage(
+          { __dkProbe: true, runToken: this.activeIframeRunToken, wantImage },
+          '*',
+        );
+      } catch {
+        done(null);
+        return;
+      }
+      window.setTimeout(() => done(null), 900);
+    });
+  }
+
+  public async captureVisualArtifactDataUrl(): Promise<string | null> {
+    if (this.runtime === 'web' || this.artifactHtmlDoc) {
+      const probe = await this.probeIframePreview(true);
+      return probe?.screenshotDataUrl || null;
+    }
+    const vis = this.artifacts.find((a) => a.kind === 'image' || a.kind === 'svg');
+    if (!vis) return null;
+    return new Promise<string | null>((resolve) => {
+      const img = new Image();
+      img.crossOrigin = 'anonymous';
+      img.onload = () => {
+        try {
+          const maxSide = 640;
+          const scale = Math.min(1, maxSide / Math.max(1, img.naturalWidth, img.naturalHeight));
+          const w = Math.max(32, Math.round(img.naturalWidth * scale));
+          const h = Math.max(32, Math.round(img.naturalHeight * scale));
+          const cv = document.createElement('canvas');
+          cv.width = w;
+          cv.height = h;
+          const ctx = cv.getContext('2d');
+          if (!ctx) return resolve(null);
+          ctx.fillStyle = '#070b14';
+          ctx.fillRect(0, 0, w, h);
+          ctx.drawImage(img, 0, 0, w, h);
+          resolve(cv.toDataURL('image/jpeg', 0.84));
+        } catch {
+          resolve(null);
+        }
+      };
+      img.onerror = () => resolve(null);
+      img.src = vis.url;
     });
   }
 
@@ -646,6 +1004,25 @@ export class CodeStudioPanel {
 <script>
 (function(){
   const TK = ${runToken};
+  let rafCount = 0;
+  const origRaf = window.requestAnimationFrame;
+  if (origRaf) {
+    window.requestAnimationFrame = function(cb) {
+      return origRaf.call(window, function(ts) {
+        rafCount++;
+        return cb(ts);
+      });
+    };
+  }
+  const origGetCtx = HTMLCanvasElement.prototype.getContext;
+  if (origGetCtx) {
+    HTMLCanvasElement.prototype.getContext = function(type, attrs) {
+      if (type === 'webgl' || type === 'webgl2' || type === 'experimental-webgl') {
+        attrs = Object.assign({}, attrs || {}, { preserveDrawingBuffer: true });
+      }
+      return origGetCtx.call(this, type, attrs);
+    };
+  }
   const post = (level, args) => {
     try {
       const txt = args.map(a => typeof a === 'object' ? JSON.stringify(a) : String(a)).join(' ');
@@ -658,6 +1035,84 @@ export class CodeStudioPanel {
   console.error = (...a) => { origErr.apply(console, a); post('error', a); };
   window.addEventListener('error', (e) => post('error', [(e.message || 'Script error') + (e.lineno ? ' (line ' + e.lineno + ')' : '')]));
   window.addEventListener('unhandledrejection', (e) => post('error', ['UnhandledPromise:', e.reason]));
+  window.addEventListener('message', (ev) => {
+    const req = ev.data;
+    if (!req || req.__dkProbe !== true || req.runToken !== TK) return;
+    try {
+      const canvases = [];
+      let screenshotDataUrl = null;
+      const cvs = Array.from(document.querySelectorAll('canvas'));
+      for (const cv of cvs) {
+        const rect = cv.getBoundingClientRect();
+        let nonBgPct = 0, distinctColors = 0, meanLuma = 0;
+        if (cv.width > 0 && cv.height > 0) {
+          try {
+            const tmp = document.createElement('canvas');
+            tmp.width = 32; tmp.height = 32;
+            const tctx = tmp.getContext('2d');
+            if (tctx) {
+              tctx.drawImage(cv, 0, 0, 32, 32);
+              const px = tctx.getImageData(0, 0, 32, 32).data;
+              const r0 = px[0], g0 = px[1], b0 = px[2];
+              let diff = 0, lSum = 0;
+              const buckets = new Set();
+              for (let i = 0; i < px.length; i += 4) {
+                const r = px[i], g = px[i+1], b = px[i+2];
+                if (Math.abs(r - r0) + Math.abs(g - g0) + Math.abs(b - b0) > 18) diff++;
+                lSum += 0.299 * r + 0.587 * g + 0.114 * b;
+                buckets.add(((r >> 4) << 8) | ((g >> 4) << 4) | (b >> 4));
+              }
+              nonBgPct = Number(((diff / 1024) * 100).toFixed(1));
+              distinctColors = buckets.size;
+              meanLuma = Math.round(lSum / 1024);
+            }
+            if (req.wantImage && !screenshotDataUrl) {
+              const maxS = 640;
+              const sc = Math.min(1, maxS / Math.max(cv.width, cv.height));
+              const snap = document.createElement('canvas');
+              snap.width = Math.max(32, Math.round(cv.width * sc));
+              snap.height = Math.max(32, Math.round(cv.height * sc));
+              const sctx = snap.getContext('2d');
+              if (sctx) {
+                sctx.drawImage(cv, 0, 0, snap.width, snap.height);
+                screenshotDataUrl = snap.toDataURL('image/jpeg', 0.82);
+              }
+            }
+          } catch (_) {}
+        }
+        canvases.push({
+          id: cv.id || '',
+          width: cv.width,
+          height: cv.height,
+          cssWidth: Math.round(rect.width),
+          cssHeight: Math.round(rect.height),
+          nonBgPct,
+          distinctColors,
+          meanLuma
+        });
+      }
+      const controls = Array.from(document.querySelectorAll('button, input, select'))
+        .slice(0, 16)
+        .map(el => (el.textContent || el.getAttribute('aria-label') || el.id || el.tagName).trim().slice(0, 32))
+        .filter(Boolean);
+      const bodyText = (document.body ? document.body.innerText : '').replace(/\s+/g, ' ').trim().slice(0, 300);
+      window.parent.postMessage({
+        __dkSandbox: true,
+        runToken: TK,
+        level: 'probe',
+        probe: {
+          viewport: { width: window.innerWidth, height: window.innerHeight },
+          rafFrames: rafCount,
+          canvases,
+          controls,
+          bodyText,
+          screenshotDataUrl
+        }
+      }, '*');
+    } catch (_) {
+      window.parent.postMessage({ __dkSandbox: true, runToken: TK, level: 'probe', probe: null }, '*');
+    }
+  });
 })();
 </script>`;
 
@@ -693,7 +1148,7 @@ export class CodeStudioPanel {
     }
   }
 
-  public async runActiveCode(): Promise<SandboxRunSummary> {
+  public async runActiveCode(options?: { captureScreenshot?: boolean }): Promise<SandboxRunSummary> {
     if (!this.sessionId) {
       await this.ensureInitialized(this.runtime, false);
     }
@@ -716,14 +1171,16 @@ export class CodeStudioPanel {
     this.artifacts = [];
     this.artifactHtmlDoc = null;
     this.artifactHtmlPath = '';
+    this.lastPreviewTelemetry = null;
 
-    // Client-side sandboxed iframe execution for HTML / JS / Three.js / SVG with JS error capture
+    // Client-side sandboxed iframe execution for HTML / JS / Three.js / SVG with JS error + DOM/Canvas telemetry capture
     if (this.runtime === 'web') {
       const t0 = performance.now();
       const token = ++this.iframeRunSeq;
       this.activeIframeRunToken = token;
       this.iframeCapturedErrors = [];
-      this.consoleEntries = [{ kind: 'sys', text: `▶ Live Preview (${this.activePath} · Three.js offline + автопроверка ошибок)\n` }];
+      this.iframeCapturedLogs = [];
+      this.consoleEntries = [{ kind: 'sys', text: `▶ Live Preview (${this.activePath} · Three.js offline + DOM/Canvas инспекция)\n` }];
       this.iframeHtmlDoc = this.buildSandboxedHtml(this.editorContent, token);
       this.lastExitCode = 0;
       this.lastDurationMs = 1;
@@ -734,22 +1191,38 @@ export class CodeStudioPanel {
         this.iframeWaitTimer = window.setTimeout(() => {
           this.iframeWaitTimer = null;
           resolve();
-        }, 900);
+        }, 950);
       });
 
+      const probe = await this.probeIframePreview(Boolean(options?.captureScreenshot));
       const dur = Math.max(1, Math.round(performance.now() - t0));
+      const zeroCanvasErr =
+        probe && probe.canvases.some((c) => c.width === 0 || c.height === 0)
+          ? 'Предупреждение инспектора превью: найден <canvas> с нулевым размером (width=0 или height=0)!'
+          : '';
       const hasErr = this.iframeCapturedErrors.length > 0;
       this.lastExitCode = hasErr ? 1 : 0;
       this.lastDurationMs = dur;
+      if (probe && probe.canvases.length > 0) {
+        const c0 = probe.canvases[0];
+        this.consoleEntries.push({
+          kind: zeroCanvasErr ? 'stderr' : 'sys',
+          text: `👁 Инспектор превью: canvas ${c0.width}×${c0.height}, заполнено ${c0.nonBgPct}%, цветов ${c0.distinctColors}, кадров ${probe.rafFrames}\n`,
+        });
+      }
       this.renderConsoleOnly();
       return {
         ok: !hasErr,
         exitCode: hasErr ? 1 : 0,
-        errorSummary: this.iframeCapturedErrors.join('\n'),
+        errorSummary: [this.iframeCapturedErrors.join('\n'), zeroCanvasErr].filter(Boolean).join('\n'),
         stdout: '',
+        consoleLogs: this.iframeCapturedLogs.slice(-15).join('\n'),
         artifactsCount: 1,
+        artifactPaths: [this.activePath],
         durationMs: dur,
         runtime: 'web',
+        telemetry: probe,
+        screenshotDataUrl: probe?.screenshotDataUrl || null,
       };
     }
 
@@ -846,21 +1319,27 @@ export class CodeStudioPanel {
       this.render();
     }
 
-    // If Rust/Python/Node produced an interactive HTML preview, also verify its JS execution in the iframe
+    // If Rust/Python/Node produced an interactive HTML preview, also verify its JS execution + probe DOM/Canvas
+    let probeTelemetry: PreviewProbeTelemetry | null = null;
+    let shotDataUrl: string | null = null;
     if (this.artifactHtmlDoc && !aborted && exitCode === 0) {
       await new Promise<void>((resolve) => {
         if (this.iframeWaitTimer !== null) window.clearTimeout(this.iframeWaitTimer);
         this.iframeWaitTimer = window.setTimeout(() => {
           this.iframeWaitTimer = null;
           resolve();
-        }, 650);
+        }, 700);
       });
+      probeTelemetry = await this.probeIframePreview(Boolean(options?.captureScreenshot));
+      shotDataUrl = probeTelemetry?.screenshotDataUrl || null;
       if (this.iframeCapturedErrors.length > 0) {
         exitCode = 1;
         this.lastExitCode = 1;
         accStderr += `\n[HTML Preview JS error]\n${this.iframeCapturedErrors.join('\n')}\n`;
         this.renderConsoleOnly();
       }
+    } else if (!aborted && exitCode === 0 && options?.captureScreenshot && this.artifacts.length > 0) {
+      shotDataUrl = await this.captureVisualArtifactDataUrl();
     }
 
     const errParts: string[] = [];
@@ -885,9 +1364,12 @@ export class CodeStudioPanel {
       errorSummary,
       stdout: accStdout.slice(-2500),
       artifactsCount: this.artifacts.length,
+      artifactPaths: this.artifacts.map((a) => a.path),
       durationMs,
       runtime: this.runtime,
       aborted,
+      telemetry: probeTelemetry,
+      screenshotDataUrl: shotDataUrl,
     };
   }
 

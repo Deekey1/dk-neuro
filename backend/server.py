@@ -59,19 +59,19 @@ class FaultInput(BaseModel):
 
 
 class ChatTurnInput(BaseModel):
-    prompt: str = Field(default="", max_length=8000)
+    prompt: str = Field(default="", max_length=32000)
     answer: str = Field(default="", max_length=48000)
 
 
 class GenerateRequest(BaseModel):
-    prompt: str = Field(default="", max_length=24000)
+    prompt: str = Field(default="", max_length=48000)
     max_new_tokens: int = Field(default=180, ge=1, le=8192)
     temperature: float = Field(default=0.05, ge=0.01, le=3.0)
     top_k: int = Field(default=8, ge=1, le=64)
     top_p: float = Field(default=0.95, ge=0.05, le=1.0)
     min_p: float = Field(default=0.0, ge=0.0, le=0.95)
     repetition_penalty: float = Field(default=1.05, ge=1.0, le=2.5)
-    system_prompt: Optional[str] = Field(default=None, max_length=32000)
+    system_prompt: Optional[str] = Field(default=None, max_length=48000)
     rag_context: Optional[str] = Field(default=None, max_length=4000)
     images: list[str] = Field(default_factory=list)
     fault: FaultInput = Field(default_factory=FaultInput)
@@ -497,7 +497,7 @@ async def generate_trace(req: GenerateRequest) -> Dict[str, Any]:
             disabled_expert=req.fault.disabled_expert,
         )
 
-        hist_dicts = [{"prompt": h.prompt, "answer": h.answer} for h in req.history[-8:]]
+        hist_dicts = [{"prompt": h.prompt, "answer": h.answer} for h in req.history[-16:]]
 
         native = engine.get_active_native_backend()
         eff_prompt = req.prompt.strip() or ("Опиши подробно это изображение." if req.images else "Привет")
@@ -543,7 +543,7 @@ async def generate_trace_stream(req: GenerateRequest, request: Request) -> Strea
         disabled_expert=req.fault.disabled_expert,
     )
 
-    hist_dicts = [{"prompt": h.prompt, "answer": h.answer} for h in req.history[-8:]]
+    hist_dicts = [{"prompt": h.prompt, "answer": h.answer} for h in req.history[-16:]]
 
     async def event_stream() -> AsyncIterator[bytes]:
         cancel_evt = threading.Event()
