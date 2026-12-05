@@ -460,7 +460,7 @@ class GGUFNativeBackend:
         self.device = "mps (gguf)"
         self.bos_token_id = 0
         self.eos_token_id = int(self.gguf_meta.get(f"{self.arch}.ple.eos_token_id") or 0)
-        self.n_ctx_active = min(max(4096, self.max_pos), 16384)
+        self.n_ctx_active = min(max(4096, self.max_pos), 32768)
         self.port = _pick_free_port()
 
         # Start native llama-server subprocess and wait until healthy
@@ -882,6 +882,7 @@ class GGUFNativeBackend:
         system_prompt: Optional[str] = None,
         rag_context: Optional[str] = None,
         images: Optional[List[str]] = None,
+        compact_trace: bool = False,
     ) -> Iterator[Dict[str, Any]]:
         vision_info: Optional[Dict[str, Any]] = None
         if images and images[0]:
@@ -986,11 +987,12 @@ class GGUFNativeBackend:
             "top_p": eff_top_p,
             "min_p": eff_min_p,
             "repeat_penalty": eff_rep,
-            "logprobs": True,
-            "top_logprobs": 8,
+            "logprobs": not compact_trace,
             "cache_prompt": True,
             "chat_template_kwargs": {"enable_thinking": False},
         }
+        if not compact_trace:
+            payload["top_logprobs"] = 8
 
         n_mac = len(self.macro_layers)
         expert_session_hits: List[Dict[int, int]] = [{} for _ in range(n_mac)]
@@ -1045,7 +1047,8 @@ class GGUFNativeBackend:
         ]
 
         step_i = 0
-        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=120)
+        last_finish_reason: Optional[str] = None
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=300)
         try:
             body_bytes = json.dumps(payload, ensure_ascii=False).encode("utf-8")
             conn.request(
@@ -1082,6 +1085,31 @@ class GGUFNativeBackend:
                 ch0 = choices[0]
                 delta = ch0.get("delta") or {}
                 finish_reason = ch0.get("finish_reason")
+                if finish_reason:
+                    last_finish_reason = str(finish_reason)
+
+                # Ultra-fast O(1) compact streaming path for Coding Studio (full Metal GPU throughput, zero per-token 3D bloat)
+                if compact_trace:
+                    piece_txt = delta.get("content")
+                    if piece_txt:
+                        tid = 50000 + step_i
+                        disp = self._format_piece_display(piece_txt, tid)
+                        generated_ids.append(tid)
+                        generated_displays.append(disp)
+                        answer_chunks.append(str(piece_txt))
+                        yield {
+                            "type": "delta",
+                            "is_eos": False,
+                            "token_id": tid,
+                            "token_display": disp,
+                            "delta": str(piece_txt),
+                            "step_index": step_i,
+                        }
+                        step_i += 1
+                    if finish_reason is not None:
+                        break
+                    continue
+
                 lp_block = ch0.get("logprobs") or {}
                 lp_items = lp_block.get("content") or []
 
@@ -1637,6 +1665,15 @@ class GGUFNativeBackend:
                         "role": "generated",
                         "raw_pos": base_ctx_tokens + step_i - 1,
                     })
+                    # Keep sliding window bounded so 3D trace remains O(1) even on long multi-thousand-token generations
+                    if len(vis_tokens_running) > 40:
+                        keep_head = min(10, n_prompt_vis)
+                        vis_tokens_running = vis_tokens_running[:keep_head] + vis_tokens_running[-(40 - keep_head):]
+                        for ridx, vt in enumerate(vis_tokens_running):
+                            vt["pos"] = ridx
+                    if len(causal_rows_vis) > 40:
+                        causal_rows_vis = causal_rows_vis[-40:]
+                        causal_sink_col = causal_sink_col[-40:]
 
                 if finish_reason is not None:
                     break
@@ -1654,6 +1691,7 @@ class GGUFNativeBackend:
             "generated_tokens": generated_displays,
             "healthy_comparison": None,
             "total_steps": step_i,
+            "finish_reason": last_finish_reason or "stop",
         }
 
     def generate_full_trace(

@@ -36,6 +36,7 @@ export async function streamGenerateTrace(
     images?: string[];
     fault?: FaultConfig;
     history?: Array<{ prompt: string; answer: string }>;
+    compact_trace?: boolean;
   },
   handlers: {
     onInit: (evt: {
@@ -52,12 +53,20 @@ export async function streamGenerateTrace(
       token_display: string;
       answer: string;
     }) => void;
+    onDelta?: (evt: {
+      is_eos: boolean;
+      token_id: number;
+      token_display: string;
+      delta: string;
+      step_index: number;
+    }) => void;
     onDone: (evt: {
       answer: string;
       generated_token_ids: number[];
       generated_tokens: string[];
       healthy_comparison: GenerateTraceResponse['healthy_comparison'];
       total_steps: number;
+      finish_reason?: string;
     }) => void;
   },
   signal?: AbortSignal,
@@ -90,6 +99,8 @@ export async function streamGenerateTrace(
         handlers.onInit(evt);
       } else if (evt.type === 'step') {
         handlers.onStep(evt);
+      } else if (evt.type === 'delta') {
+        handlers.onDelta?.(evt);
       } else if (evt.type === 'done') {
         handlers.onDone(evt);
       } else if (evt.type === 'error') {

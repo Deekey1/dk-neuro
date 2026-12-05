@@ -94,6 +94,10 @@ export class CodeStudioPanel {
   private undoStack: Array<{ path: string; prevCode: string; label: string }> = [];
   private patchBannerText = '';
   private patchFlashTimer: number | null = null;
+  private isStreamingIntoEditor = false;
+  private streamingFilePath = '';
+  private streamingAutoScroll = true;
+  private streamingLineCount = 1;
 
   constructor(hostEl: HTMLElement, callbacks: CodeStudioCallbacks) {
     this.hostEl = hostEl;
@@ -115,6 +119,210 @@ export class CodeStudioPanel {
 
   public getRuntime(): SandboxRuntime {
     return this.runtime;
+  }
+
+  public getFileNames(): string[] {
+    return this.files.filter((f) => !f.is_binary).map((f) => f.path);
+  }
+
+  public isEditorStreaming(): boolean {
+    return this.isStreamingIntoEditor;
+  }
+
+  public pickNewFilename(runtime: SandboxRuntime, promptHint = '', explicitName = ''): string {
+    const extMap: Record<SandboxRuntime, string> = {
+      web: '.html',
+      python: '.py',
+      node: '.js',
+      rust: '.rs',
+    };
+    const ext = extMap[runtime] || '.txt';
+    const existing = new Set(this.files.map((f) => f.path.toLowerCase()));
+
+    const sanitizeBase = (raw: string): string => {
+      const cleaned = raw
+        .trim()
+        .replace(/^.*[/\\]/, '')
+        .replace(/\.[a-zA-Z0-9]+$/, '')
+        .replace(/[^a-zA-Z0-9_-]+/g, '_')
+        .replace(/^_+|_+$/g, '')
+        .slice(0, 32);
+      return cleaned;
+    };
+
+    let base = sanitizeBase(explicitName);
+    if (!base) {
+      const low = promptHint.toLowerCase();
+      const kwMap: Array<[RegExp, string]> = [
+        [/жидк|fluid|вода|water|дым|smoke/i, 'fluid_sim'],
+        [/солнеч|планет|solar|orbit/i, 'solar_system'],
+        [/галакт|звезд|galaxy|star|частиц|particle/i, 'particles'],
+        [/фрактал|мандельб|fractal|mandelbrot|дерев|tree/i, 'fractal'],
+        [/рейтрейс|сфер|raytrac|sphere/i, 'raytracer'],
+        [/лоренц|аттракт|lorenz|attractor/i, 'lorenz'],
+        [/змейк|snake/i, 'snake_game'],
+        [/тетрис|tetris/i, 'tetris'],
+        [/пинг|понг|pong|арканоид|breakout/i, 'arcade_game'],
+        [/шар|физик|ball|physics|маятник|pendulum/i, 'physics_sim'],
+        [/граф|дейкстр|dijkstra|graph|лабиринт|maze/i, 'graph_algo'],
+        [/сорт|sort|фибонач|fib|прост|prime/i, 'algorithm'],
+        [/график|диаграмм|chart|plot|поверхн|surface/i, 'chart'],
+        [/час|clock|таймер|timer/i, 'clock'],
+        [/калькул|calc/i, 'calculator'],
+        [/игр|game/i, 'game'],
+        [/3d|three|куб|cube|сцен|scene/i, 'scene_3d'],
+      ];
+      for (const [rx, slug] of kwMap) {
+        if (rx.test(low)) {
+          base = slug;
+          break;
+        }
+      }
+    }
+    if (!base) {
+      base = runtime === 'web' ? 'app' : runtime === 'rust' ? 'program' : 'script';
+    }
+
+    let candidate = `${base}${ext}`;
+    if (!existing.has(candidate.toLowerCase())) return candidate;
+    for (let i = 2; i < 99; i++) {
+      candidate = `${base}_${i}${ext}`;
+      if (!existing.has(candidate.toLowerCase())) return candidate;
+    }
+    return `${base}_${Date.now() % 1000}${ext}`;
+  }
+
+  public async beginLiveCodeTab(
+    filename: string,
+    runtime: SandboxRuntime,
+    reuseExisting = false,
+  ): Promise<string> {
+    if (!this.sessionId) {
+      await this.ensureInitialized(runtime, false);
+    }
+    if (!this.sessionId) return filename;
+
+    if (this.isDirty && this.activePath) {
+      await this.saveCurrentFile();
+    }
+
+    let targetName = filename;
+    const existing = this.files.find((f) => f.path === targetName);
+    if (existing && reuseExisting) {
+      if (this.editorContent) {
+        this.pushUndo(targetName, this.editorContent, 'перезапись (авто-фикс)');
+      }
+      existing.content = '';
+      existing.size = 0;
+    } else {
+      if (existing) {
+        targetName = this.pickNewFilename(runtime, '', filename);
+      }
+      this.files.push({ path: targetName, size: 0, is_binary: false, content: '' });
+    }
+
+    this.runtime = runtime;
+    this.activePath = targetName;
+    this.editorContent = '';
+    this.isDirty = true;
+    this.isStreamingIntoEditor = true;
+    this.streamingFilePath = targetName;
+    this.streamingAutoScroll = true;
+    this.streamingLineCount = 1;
+    this.patchBannerText = '';
+    this.callbacks.onActiveFileChanged?.(this.activePath, this.runtime);
+    this.render();
+    return targetName;
+  }
+
+  public updateLiveStreamingCode(code: string, rateHint = ''): void {
+    if (!this.isStreamingIntoEditor) return;
+    this.editorContent = code;
+    const f = this.files.find((x) => x.path === this.activePath);
+    if (f) f.content = code;
+
+    const ta = document.getElementById('cs-textarea') as HTMLTextAreaElement | null;
+    const gut = document.getElementById('cs-gutter');
+    const stEl = document.getElementById('cs-stream-status');
+
+    const lineCount = Math.max(1, code.split('\n').length);
+    if (ta) {
+      ta.value = code;
+      if (this.streamingAutoScroll) {
+        ta.scrollTop = ta.scrollHeight;
+        if (gut) gut.scrollTop = ta.scrollTop;
+      }
+    }
+    if (gut && lineCount !== this.streamingLineCount) {
+      this.streamingLineCount = lineCount;
+      gut.textContent = Array.from({ length: lineCount }, (_, i) => i + 1).join('\n');
+    }
+    if (stEl) {
+      stEl.textContent = `✎ Пишет в ${this.streamingFilePath} · ${lineCount} стр.${rateHint ? ` · ${rateHint}` : ''}`;
+    }
+  }
+
+  public async finishLiveCodeTab(finalCode: string, explicitNameHint = ''): Promise<string> {
+    if (!this.sessionId) {
+      this.isStreamingIntoEditor = false;
+      return this.activePath;
+    }
+
+    let finalPath = this.activePath;
+    if (explicitNameHint) {
+      const betterName = this.pickNewFilename(this.runtime, '', explicitNameHint);
+      if (betterName && betterName !== this.activePath) {
+        const curEntry = this.files.find((x) => x.path === this.activePath);
+        if (curEntry) curEntry.path = betterName;
+        finalPath = betterName;
+        this.activePath = betterName;
+      }
+    }
+
+    this.isStreamingIntoEditor = false;
+    this.streamingFilePath = '';
+    this.editorContent = finalCode;
+    this.isDirty = false;
+    const lines = Math.max(1, finalCode.split('\n').length);
+    this.patchBannerText = `✦ Создана вкладка ${finalPath} (${lines} стр.)`;
+
+    await saveSandboxFile(this.sessionId, finalPath, finalCode);
+    const listed = await listSandboxFiles(this.sessionId);
+    this.files = listed.files;
+    this.callbacks.onActiveFileChanged?.(this.activePath, this.runtime);
+    this.render();
+    this.flashPatchedEditor();
+    return finalPath;
+  }
+
+  public async abortLiveCodeStream(): Promise<void> {
+    if (!this.isStreamingIntoEditor) return;
+    this.isStreamingIntoEditor = false;
+    this.streamingFilePath = '';
+    if (this.sessionId && this.activePath && this.editorContent.trim()) {
+      await saveSandboxFile(this.sessionId, this.activePath, this.editorContent).catch(() => {});
+      const listed = await listSandboxFiles(this.sessionId).catch(() => null);
+      if (listed) this.files = listed.files;
+      this.isDirty = false;
+    }
+    this.render();
+  }
+
+  public async focusFileTab(path: string): Promise<void> {
+    if (!this.sessionId) return;
+    if (path === this.activePath) {
+      this.render();
+      return;
+    }
+    await this.saveCurrentFile();
+    const found = this.files.find((f) => f.path === path && !f.is_binary);
+    if (!found) return;
+    this.activePath = found.path;
+    this.editorContent = found.content || '';
+    this.runtime = this.inferRuntime(found.path, this.runtime);
+    this.isDirty = false;
+    this.callbacks.onActiveFileChanged?.(this.activePath, this.runtime);
+    this.render();
   }
 
   public setAutoFixStatus(kind: AutoFixStatusKind | null, text = ''): void {
@@ -744,11 +952,13 @@ export class CodeStudioPanel {
       .filter((f) => !f.is_binary)
       .map((f) => {
         const act = f.path === this.activePath;
+        const isStr = this.isStreamingIntoEditor && f.path === this.streamingFilePath;
         return `
-          <div class="cs-file-tab ${act ? 'active' : ''}" data-cs-file="${this.esc(f.path)}">
-            <span>${this.esc(f.path)}${act && this.isDirty ? ' •' : ''}</span>
+          <div class="cs-file-tab ${act ? 'active' : ''} ${isStr ? 'is-streaming' : ''}" data-cs-file="${this.esc(f.path)}">
+            ${isStr ? `<span class="cs-tab-live-dot"></span>` : ''}
+            <span>${this.esc(f.path)}${act && this.isDirty && !isStr ? ' •' : ''}</span>
             ${
-              this.files.filter((x) => !x.is_binary).length > 1
+              !isStr && this.files.filter((x) => !x.is_binary).length > 1
                 ? `<button class="cs-file-del" data-cs-del="${this.esc(f.path)}" title="Удалить файл">×</button>`
                 : ''
             }
@@ -905,6 +1115,14 @@ export class CodeStudioPanel {
           </div>
         </div>
         ${
+          this.isStreamingIntoEditor
+            ? `<div class="cs-stream-banner">
+                <span class="gen-spinner sm"></span>
+                <span id="cs-stream-status">✎ Пишет в ${this.esc(this.streamingFilePath)} · ${lineCount} стр.</span>
+              </div>`
+            : ''
+        }
+        ${
           this.autoFixStatus
             ? `<div class="cs-test-banner ${this.autoFixStatus.kind}">
                 <span class="cs-test-banner-left">
@@ -930,7 +1148,7 @@ export class CodeStudioPanel {
         }
 
         <div class="cs-workspace">
-          <div class="cs-editor-pane">
+          <div class="cs-editor-pane ${this.isStreamingIntoEditor ? 'streaming' : ''}">
             <div class="cs-file-bar">
               <div class="cs-file-tabs">${fileTabsHtml}</div>
               <button class="cs-new-file-btn" id="cs-btn-newfile" title="Создать новый файл">+</button>
@@ -1079,6 +1297,9 @@ export class CodeStudioPanel {
     const gut = document.getElementById('cs-gutter');
     ta?.addEventListener('scroll', () => {
       if (gut) gut.scrollTop = ta.scrollTop;
+      if (this.isStreamingIntoEditor) {
+        this.streamingAutoScroll = ta.scrollHeight - ta.scrollTop - ta.clientHeight < 48;
+      }
     });
     ta?.addEventListener('input', () => {
       this.editorContent = ta.value;

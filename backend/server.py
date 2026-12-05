@@ -59,23 +59,24 @@ class FaultInput(BaseModel):
 
 
 class ChatTurnInput(BaseModel):
-    prompt: str = Field(default="", max_length=4000)
-    answer: str = Field(default="", max_length=12000)
+    prompt: str = Field(default="", max_length=8000)
+    answer: str = Field(default="", max_length=48000)
 
 
 class GenerateRequest(BaseModel):
-    prompt: str = Field(default="", max_length=16000)
-    max_new_tokens: int = Field(default=180, ge=1, le=2048)
+    prompt: str = Field(default="", max_length=24000)
+    max_new_tokens: int = Field(default=180, ge=1, le=8192)
     temperature: float = Field(default=0.05, ge=0.01, le=3.0)
     top_k: int = Field(default=8, ge=1, le=64)
     top_p: float = Field(default=0.95, ge=0.05, le=1.0)
     min_p: float = Field(default=0.0, ge=0.0, le=0.95)
     repetition_penalty: float = Field(default=1.05, ge=1.0, le=2.5)
-    system_prompt: Optional[str] = Field(default=None, max_length=24000)
+    system_prompt: Optional[str] = Field(default=None, max_length=32000)
     rag_context: Optional[str] = Field(default=None, max_length=4000)
     images: list[str] = Field(default_factory=list)
     fault: FaultInput = Field(default_factory=FaultInput)
     history: list[ChatTurnInput] = Field(default_factory=list)
+    compact_trace: bool = Field(default=False)
 
 
 class VisionAnalyzeRequest(BaseModel):
@@ -570,6 +571,7 @@ async def generate_trace_stream(req: GenerateRequest, request: Request) -> Strea
                     try:
                         sig = inspect.signature(native.iter_generate_trace)
                         accepts_images = "images" in sig.parameters
+                        accepts_compact = "compact_trace" in sig.parameters
                         fallback_vis_info: Optional[Dict[str, Any]] = None
                         prompt_for_model = eff_prompt
                         if req.images and not accepts_images:
@@ -601,6 +603,8 @@ async def generate_trace_stream(req: GenerateRequest, request: Request) -> Strea
                         )
                         if accepts_images:
                             kw["images"] = req.images
+                        if accepts_compact:
+                            kw["compact_trace"] = req.compact_trace
 
                         for item in native.iter_generate_trace(**kw):
                             if fallback_vis_info is not None:
