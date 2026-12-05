@@ -4121,3 +4121,310 @@ body.is-col-resizing * {
   max-height: 140px;
   object-fit: contain;
 }
+
+/* ============================================================================
+ * Multi-Agent 3D Split View, 3D Orbit Labels, Verdict Cards & Agent Timeline
+ * ============================================================================ */
+.mode-code.code-split-3d .viewport-3d {
+  left: calc(var(--left-panel-w, 308px) + 20px);
+  top: 56px;
+  right: 12px;
+  bottom: calc(56vh + 10px);
+  width: auto;
+  height: auto;
+  border-radius: 12px;
+  border: 1px solid rgba(56, 189, 248, 0.28);
+  box-shadow: 0 12px 34px rgba(0, 0, 0, 0.5);
+  overflow: hidden;
+  z-index: 25;
+}
+
+.mode-code.code-split-3d .code-studio-host {
+  top: calc(44vh + 2px);
+}
+
+.cs-btn.team-on {
+  border-color: rgba(192, 132, 252, 0.52);
+  background: rgba(168, 85, 247, 0.18);
+  color: #e9d5ff;
+}
+
+.cs-btn.split3d-on {
+  border-color: rgba(52, 211, 153, 0.55);
+  background: rgba(16, 185, 129, 0.18);
+  color: #a7f3d0;
+}
+
+.scene-agent-pod-label {
+  pointer-events: none;
+  padding: 5px 9px;
+  border-radius: 7px;
+  background: rgba(7, 11, 20, 0.86);
+  border: 1px solid rgba(148, 163, 184, 0.28);
+  backdrop-filter: blur(8px);
+  text-align: center;
+  min-width: 132px;
+  transition: opacity 0.25s ease, border-color 0.25s ease, box-shadow 0.25s ease;
+}
+
+.scene-agent-pod-label.role-coder.is-active {
+  border-color: rgba(56, 189, 248, 0.72);
+  box-shadow: 0 0 16px rgba(56, 189, 248, 0.28);
+}
+
+.scene-agent-pod-label.role-reviewer.is-active {
+  border-color: rgba(192, 132, 252, 0.75);
+  box-shadow: 0 0 16px rgba(192, 132, 252, 0.3);
+}
+
+.scene-agent-pod-label.is-dim {
+  opacity: 0.55;
+}
+
+.sap-pod-title {
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  font-weight: 700;
+  letter-spacing: 0.06em;
+  color: #f1f5f9;
+}
+
+.scene-agent-pod-label.role-coder .sap-pod-title {
+  color: #7dd3fc;
+}
+
+.scene-agent-pod-label.role-reviewer .sap-pod-title {
+  color: #e9d5ff;
+}
+
+.sap-pod-sub {
+  font-family: var(--font-mono);
+  font-size: 9px;
+  color: #94a3b8;
+  margin-top: 2px;
+  white-space: nowrap;
+}
+
+.scene-tool-node-label {
+  pointer-events: none;
+  display: inline-flex;
+  flex-direction: column;
+  padding: 3px 7px;
+  border-radius: 6px;
+  background: rgba(7, 11, 20, 0.82);
+  border: 1px solid rgba(148, 163, 184, 0.22);
+  font-family: var(--font-mono);
+  transition: border-color 0.2s ease, box-shadow 0.2s ease;
+}
+
+.scene-tool-node-label.is-active {
+  border-color: rgba(251, 191, 36, 0.72);
+  box-shadow: 0 0 14px rgba(251, 191, 36, 0.25);
+}
+
+.scene-tool-node-label.is-err {
+  border-color: rgba(244, 63, 94, 0.8);
+  box-shadow: 0 0 14px rgba(244, 63, 94, 0.3);
+}
+
+.stn-name {
+  font-size: 10px;
+  font-weight: 600;
+  color: #e2e8f0;
+  white-space: nowrap;
+}
+
+.stn-sub {
+  font-size: 8.5px;
+  color: #64748b;
+  white-space: nowrap;
+}
+
+.scene-agent-phase-badge {
+  pointer-events: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 3px 10px;
+  border-radius: 999px;
+  background: rgba(7, 11, 20, 0.88);
+  border: 1px solid rgba(148, 163, 184, 0.28);
+  font-family: var(--font-mono);
+  font-size: 9.5px;
+  font-weight: 600;
+  letter-spacing: 0.08em;
+  color: #e2e8f0;
+}
+
+.sap-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: #38bdf8;
+}
+
+.scene-handoff-pill {
+  pointer-events: none;
+  padding: 3px 9px;
+  border-radius: 999px;
+  background: rgba(15, 23, 42, 0.94);
+  border: 1px solid rgba(251, 191, 36, 0.65);
+  color: #fef08a;
+  font-family: var(--font-mono);
+  font-size: 10px;
+  font-weight: 600;
+  white-space: nowrap;
+  box-shadow: 0 0 14px rgba(251, 191, 36, 0.32);
+}
+
+.chat-verdict-card {
+  margin: 4px 0 6px;
+  border-radius: 8px;
+  overflow: hidden;
+  border: 1px solid rgba(148, 163, 184, 0.25);
+}
+
+.chat-verdict-card.approve {
+  border-color: rgba(16, 185, 129, 0.45);
+  background: rgba(16, 185, 129, 0.1);
+}
+
+.chat-verdict-card.revise {
+  border-color: rgba(251, 113, 133, 0.48);
+  background: rgba(244, 63, 94, 0.1);
+}
+
+.chat-verdict-head {
+  padding: 5px 9px;
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  font-weight: 700;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.08);
+}
+
+.chat-verdict-card.approve .chat-verdict-head {
+  color: #6ee7b7;
+}
+
+.chat-verdict-card.revise .chat-verdict-head {
+  color: #fda4af;
+}
+
+.chat-verdict-body {
+  padding: 6px 9px;
+  font-size: 11px;
+  line-height: 1.48;
+  color: #e2e8f0;
+  white-space: pre-wrap;
+}
+
+.agent-timeline-bar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding-bottom: 6px;
+  margin-bottom: 5px;
+  border-bottom: 1px solid rgba(148, 163, 184, 0.16);
+}
+
+.ag-tl-head {
+  font-family: var(--font-mono);
+  font-size: 9.5px;
+  font-weight: 700;
+  letter-spacing: 0.08em;
+  color: #34d399;
+  flex-shrink: 0;
+}
+
+.ag-tl-scroll {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  overflow-x: auto;
+  padding-bottom: 2px;
+}
+
+.ag-tl-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 2px 7px;
+  border-radius: 5px;
+  border: 1px solid rgba(148, 163, 184, 0.25);
+  background: rgba(15, 23, 42, 0.72);
+  color: #cbd5e1;
+  font-family: var(--font-mono);
+  font-size: 10px;
+  cursor: pointer;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.ag-tl-pill.cod {
+  border-color: rgba(56, 189, 248, 0.34);
+}
+
+.ag-tl-pill.rev {
+  border-color: rgba(192, 132, 252, 0.4);
+  color: #e9d5ff;
+}
+
+.ag-tl-pill.err {
+  border-color: rgba(244, 63, 94, 0.5);
+  color: #fda4af;
+}
+
+.ag-tl-pill.active {
+  background: rgba(56, 189, 248, 0.22);
+  border-color: rgba(56, 189, 248, 0.78);
+  color: #fff;
+}
+
+.ag-tl-pill.rev.active {
+  background: rgba(168, 85, 247, 0.26);
+  border-color: rgba(192, 132, 252, 0.82);
+}
+
+.ag-tl-role {
+  font-weight: 700;
+  opacity: 0.85;
+}
+
+.ag-tl-arrow {
+  font-family: var(--font-mono);
+  font-size: 10px;
+  color: #475569;
+  flex-shrink: 0;
+}
+
+.insp-agent-step {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 6px;
+  padding: 5px 7px;
+  margin-bottom: 5px;
+  border-radius: 6px;
+  border-left: 2px solid #34d399;
+  background: rgba(15, 23, 42, 0.6);
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+}
+
+.insp-agent-step.err {
+  border-left-color: #f43f5e;
+}
+
+.ias-id {
+  color: #7dd3fc;
+  font-weight: 700;
+}
+
+.ias-txt {
+  color: #e2e8f0;
+}
+
+.ias-det {
+  color: #94a3b8;
+  font-size: 9.5px;
+}

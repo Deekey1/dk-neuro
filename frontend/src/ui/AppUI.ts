@@ -14,6 +14,12 @@ import { getThermalHex, NeuroScene } from '../scene/NeuroScene';
 import { CodeStudioPanel, type PatchHunk } from './CodeStudioPanel';
 import { ModelBrowserModal } from './ModelBrowserModal';
 import type {
+  AgentCapsuleState,
+  AgentLoopPhase,
+  AgentRole,
+  AgentSceneState,
+  AgentTimelineStep,
+  AgentToolNodeKind,
   FaultConfig,
   FaultMode,
   GenerateTraceResponse,
@@ -187,6 +193,7 @@ export class AppUI {
     rag: true,
     attribution: true,
     loopCore: true,
+    agents: true,
   };
 
   // Long-hover slider tooltip state
@@ -250,6 +257,50 @@ export class AppUI {
   private agentStepCount = 0;
   private readonly maxAgentSteps = 7;
   private autoFixCancelled = false;
+  private multiAgentEnabled = true;
+  private split3DInCode = false;
+  private reviewRound = 0;
+  private readonly maxReviewRounds = 2;
+  private currentUserTaskGoal = '';
+  private reviewerHistory: Array<{ prompt: string; answer: string }> = [];
+  private agentTimeline: AgentTimelineStep[] = [];
+  private selectedTimelineIdx = -1;
+  private agentSceneState: AgentSceneState = {
+    visible: false,
+    multiAgent: true,
+    activeRole: 'coder',
+    phase: 'idle',
+    activeTool: null,
+    toolDirection: 'idle',
+    toolStatusOk: true,
+    handoffFrom: null,
+    handoffTo: null,
+    handoffLabel: '',
+    handoffStamp: 0,
+    visionPulseStamp: 0,
+    agents: {
+      coder: {
+        role: 'coder',
+        title: 'КОДЕР',
+        status: 'Ожидание',
+        kvTokens: 0,
+        kvMb: 0,
+        turns: 0,
+        toolCalls: 0,
+        lastAction: 'Готов к задаче',
+      },
+      reviewer: {
+        role: 'reviewer',
+        title: 'РЕВЬЮЕР',
+        status: 'Ожидание',
+        kvTokens: 0,
+        kvMb: 0,
+        turns: 0,
+        toolCalls: 0,
+        lastAction: 'Ожидает код на ревью',
+      },
+    },
+  };
   private chatCodeBlocks: Array<{ code: string; lang: string }> = [];
   private chatPatchBlocks: Array<PatchHunk[]> = [];
 
@@ -269,6 +320,8 @@ export class AppUI {
     tokenCount?: number;
     tokPerSec?: number;
     codeRuntime?: SandboxRuntime;
+    agentRole?: AgentRole;
+    reviewVerdict?: { status: 'APPROVE' | 'REVISE'; body: string } | null;
     isAutoFix?: boolean;
     isAgentStep?: boolean;
     editorFilePath?: string;
@@ -350,6 +403,17 @@ export class AppUI {
       },
       onActiveFileChanged: () => {
         if (this.mode === 'code') this.renderLeftPanel();
+      },
+      onToggleMultiAgent: (enabled) => {
+        this.multiAgentEnabled = enabled;
+        this.syncAgentScene({ multiAgent: enabled });
+        if (this.mode === 'code') this.renderLeftPanel();
+      },
+      onToggle3DSplit: (enabled) => {
+        this.split3DInCode = enabled;
+        this.applyInspectorLayout();
+        this.syncAgentScene({ visible: enabled || this.agentTimeline.length > 0 }, enabled);
+        window.requestAnimationFrame(() => this.scene?.handleResize());
       },
     });
 
@@ -483,9 +547,14 @@ export class AppUI {
       this.root.style.setProperty('--left-panel-w', `${this.leftPanelWidth}px`);
     }
     const isCode = this.mode === 'code';
+    const isSplit3D = isCode && this.split3DInCode;
     this.root.classList.toggle('mode-code', isCode);
+    this.root.classList.toggle('code-split-3d', isSplit3D);
     if (this.codeStudioHostEl) {
       this.codeStudioHostEl.setAttribute('aria-hidden', isCode ? 'false' : 'true');
+    }
+    if (this.scene) {
+      window.requestAnimationFrame(() => this.scene?.handleResize());
     }
     if (!this.rightPanelEl) return;
     this.inspectorWidth = this.clampInspectorWidth(this.inspectorWidth);
@@ -850,6 +919,11 @@ export class AppUI {
     this.autoFixCancelled = true;
     this.autoFixAttempt = 0;
     this.agentStepCount = 0;
+    this.syncAgentScene({
+      phase: 'idle',
+      activeTool: null,
+      toolDirection: 'idle',
+    });
     this.stopGenTimer();
     if (this.genAbortCtrl) {
       this.genAbortCtrl.abort();
@@ -877,6 +951,27 @@ export class AppUI {
     this.autoFixCancelled = true;
     this.autoFixAttempt = 0;
     this.agentStepCount = 0;
+    this.reviewRound = 0;
+    this.reviewerHistory = [];
+    this.agentTimeline = [];
+    this.selectedTimelineIdx = -1;
+    this.currentUserTaskGoal = '';
+    this.agentSceneState = {
+      ...this.agentSceneState,
+      visible: this.split3DInCode,
+      phase: 'idle',
+      activeRole: 'coder',
+      activeTool: null,
+      toolDirection: 'idle',
+      handoffFrom: null,
+      handoffTo: null,
+      handoffLabel: '',
+      agents: {
+        coder: { role: 'coder', title: 'КОДЕР', status: 'Ожидание', kvTokens: 0, kvMb: 0, turns: 0, toolCalls: 0, lastAction: 'Готов к задаче', verdict: null },
+        reviewer: { role: 'reviewer', title: 'РЕВЬЮЕР', status: 'Ожидание', kvTokens: 0, kvMb: 0, turns: 0, toolCalls: 0, lastAction: 'Ожидает код на ревью', verdict: null },
+      },
+    };
+    this.scene?.setAgentState(this.agentSceneState);
     this.stopGenTimer();
     if (this.genAbortCtrl) {
       this.genAbortCtrl.abort();
@@ -1299,6 +1394,337 @@ export class AppUI {
     await this.codeStudio.loadCodeFromChat(code, lang, autoRun);
   }
 
+  private syncAgentScene(patch?: Partial<AgentSceneState>, autoFrame = false): void {
+    if (patch) {
+      this.agentSceneState = {
+        ...this.agentSceneState,
+        ...patch,
+        agents: patch.agents
+          ? {
+              coder: { ...this.agentSceneState.agents.coder, ...patch.agents.coder },
+              reviewer: { ...this.agentSceneState.agents.reviewer, ...patch.agents.reviewer },
+            }
+          : this.agentSceneState.agents,
+      };
+    }
+    const shouldShow =
+      this.agentSceneState.visible ||
+      this.split3DInCode ||
+      this.agentTimeline.length > 0;
+    this.agentSceneState.visible = shouldShow;
+    this.agentSceneState.multiAgent = this.multiAgentEnabled;
+    this.scene?.setAgentState(this.agentSceneState, autoFrame);
+  }
+
+  private pushAgentStep(
+    step: Omit<AgentTimelineStep, 'id' | 'timestamp'>,
+    scenePatch?: Partial<AgentSceneState>,
+  ): void {
+    const rec: AgentTimelineStep = {
+      ...step,
+      id: this.agentTimeline.length + 1,
+      timestamp: Date.now(),
+    };
+    this.agentTimeline.push(rec);
+    if (this.agentTimeline.length > 36) this.agentTimeline.shift();
+    this.selectedTimelineIdx = this.agentTimeline.length - 1;
+
+    const ag = this.agentSceneState.agents[rec.role];
+    ag.lastAction = rec.title;
+    ag.status =
+      rec.phase === 'approved'
+        ? 'Одобрено'
+        : rec.phase === 'revise'
+          ? 'Замечания'
+          : rec.phase === 'reviewing'
+            ? 'Ревью'
+            : rec.phase === 'coding'
+              ? 'Пишет код'
+              : rec.phase === 'executing'
+                ? 'Запуск'
+                : 'Активен';
+    if (rec.tool) ag.toolCalls += 1;
+    if (rec.tokensUsed) {
+      ag.kvTokens += rec.tokensUsed;
+      ag.kvMb = Number(((ag.kvTokens * 42) / 1024).toFixed(2));
+    }
+    if (rec.verdict) ag.verdict = rec.verdict;
+
+    this.syncAgentScene({
+      visible: true,
+      activeRole: rec.role,
+      phase: rec.phase,
+      activeTool: rec.tool ?? this.agentSceneState.activeTool,
+      toolStatusOk: rec.ok,
+      ...(scenePatch || {}),
+    });
+    if (this.mode !== 'code' || this.split3DInCode) {
+      this.renderBottomDock();
+      if (this.inspected.kind === 'agent_capsule' || this.inspected.kind === 'agent_tool') {
+        this.renderInspector();
+      }
+    }
+  }
+
+  private replayAgentStepIn3D(idx: number): void {
+    const rec = this.agentTimeline[idx];
+    if (!rec) return;
+    this.selectedTimelineIdx = idx;
+    const isHandoff = Boolean(rec.handoffTo);
+    this.syncAgentScene(
+      {
+        visible: true,
+        activeRole: rec.role,
+        phase: rec.phase,
+        activeTool: rec.tool ?? null,
+        toolDirection: rec.tool ? (rec.phase === 'executing' ? 'exec' : rec.phase === 'observing' ? 'return' : 'out') : 'idle',
+        toolStatusOk: rec.ok,
+        handoffFrom: isHandoff ? rec.role : null,
+        handoffTo: rec.handoffTo ?? null,
+        handoffLabel: isHandoff ? rec.title : '',
+        handoffStamp: isHandoff ? Date.now() : this.agentSceneState.handoffStamp,
+      },
+      false,
+    );
+    this.inspected = rec.tool
+      ? {
+          kind: 'agent_tool',
+          agentToolKind: rec.tool,
+          agentRole: rec.role,
+          agentStepIdx: idx,
+          label: `Шаг #${rec.id} · ${rec.title}`,
+        }
+      : {
+          kind: 'agent_capsule',
+          agentRole: rec.role,
+          agentStepIdx: idx,
+          label: `Шаг #${rec.id} · ${rec.role === 'reviewer' ? 'Ревьюер' : 'Кодер'}`,
+        };
+    this.userPinnedInspector = true;
+    this.renderBottomDock();
+    this.renderInspector();
+  }
+
+  private pushPreviewScreenshotToVision3D(shotDataUrl: string | null | undefined): void {
+    if (!shotDataUrl) return;
+    this.syncAgentScene({ visionPulseStamp: Date.now() });
+    analyzeVisionImage(shotDataUrl)
+      .then((vInfo) => {
+        this.activeVisionInfo = vInfo;
+        this.scene.setVisionImage(vInfo);
+      })
+      .catch(() => {});
+  }
+
+  private buildReviewerSystemPrompt(runtime: SandboxRuntime, filename: string): string {
+    const workspaceOverview = this.codeStudio.getWorkspaceOverview();
+    const fileOutline = this.codeStudio.getFileOutline(filename);
+    const hasVision = Boolean(this.info?.model_config?.supports_vision);
+    return [
+      'Ты — строгий независимый агент РЕВЬЮЕР (QA + код-ревью + визуальный аудитор) в команде с агентом КОДЕР в среде DK NEURO.',
+      'Твоя память (KV-Cache) изолирована от Кодера, чтобы давать объективную проверку результата.',
+      `Язык проекта: ${runtime} | Проверяемый файл: ${filename}.`,
+      '',
+      '=== ТВОИ ИНСТРУМЕНТЫ (только чтение — ты НЕ редактируешь файл сам!) ===',
+      `- Прочитать строки файла: <read_file path="${filename}" start_line="1" end_line="220" />`,
+      `- Поиск по файлу: <search_in_file path="${filename}" query="..." />`,
+      '- Список файлов: <list_files />',
+      '',
+      '=== ПРАВИЛА ПРОВЕРКИ ===',
+      '1) Сверь результат с исходным запросом пользователя.',
+      '2) Проверь телеметрию превью (размеры canvas, пустой/чёрный экран, FPS, JS-ошибки, тесты #[test]/assert)' +
+        (hasVision ? ' и приложенный реальный скриншот превью.' : '.'),
+      '3) Если в разделе «КОД НА ПРОВЕРКУ» уже виден весь файл — НЕ вызывай <read_file>, сразу выноси <verdict>. Если длинный файл обрезан — вызови ТОЛЬКО <read_file ... /> без <verdict> и дождись ответа.',
+      '4) Когда готов вынести вердикт — верни СТРОГО один из двух тегов (без лишней воды):',
+      '   - Если всё работает, визуально корректно и соответствует задаче:',
+      '     <verdict status="APPROVE">Краткое подтверждение (1–2 предложения по-русски).</verdict>',
+      '   - Если есть реальный баг, невыполненное требование, пустой экран или сломанный UI:',
+      '     <verdict status="REVISE">1) Конкретный дефект и где он в коде\n2) Что именно Кодер должен исправить</verdict>',
+      '',
+      workspaceOverview,
+      '',
+      '=== КОД НА ПРОВЕРКУ ===',
+      fileOutline,
+    ].join('\n');
+  }
+
+  private parseReviewerVerdict(rawText: string): { status: 'APPROVE' | 'REVISE'; body: string } | null {
+    const m = /<verdict\b[^>]*status\s*=\s*["']?(APPROVE|REVISE)["']?[^>]*>([\s\S]*?)<\/verdict>/i.exec(rawText);
+    if (m) {
+      return {
+        status: m[1].toUpperCase() === 'REVISE' ? 'REVISE' : 'APPROVE',
+        body: m[2].trim(),
+      };
+    }
+    const up = rawText.toUpperCase();
+    if (up.includes('REVISE')) {
+      return { status: 'REVISE', body: rawText.replace(/<[^>]+>/g, '').trim().slice(0, 800) };
+    }
+    if (up.includes('APPROVE') || rawText.trim().length > 10) {
+      return { status: 'APPROVE', body: rawText.replace(/<[^>]+>/g, '').trim().slice(0, 600) };
+    }
+    return null;
+  }
+
+  private async handleReviewerReply(
+    answer: string,
+    targetRuntime: SandboxRuntime,
+    liveTurnRef: {
+      reviewVerdict?: { status: 'APPROVE' | 'REVISE'; body: string } | null;
+      toolSteps?: Array<{ icon: string; label: string; detail?: string; ok?: boolean; screenshot?: string | null }>;
+      tokenCount?: number;
+    },
+    apiPromptSent: string,
+  ): Promise<void> {
+    if (this.autoFixCancelled) return;
+    this.reviewerHistory.push({ prompt: apiPromptSent.slice(0, 8000), answer: answer.slice(0, 4000) });
+    if (this.reviewerHistory.length > 8) this.reviewerHistory.shift();
+
+    const parsed = this.parseStreamingCodeResponse(answer);
+    const stepsLog = (liveTurnRef.toolSteps = liveTurnRef.toolSteps || []);
+    const toolObs: string[] = [];
+
+    for (const tc of parsed.toolCalls) {
+      const name = tc.name.toLowerCase();
+      const args = tc.arguments || {};
+      if (name === 'read_file') {
+        const p = String(args.path || this.codeStudio.getActiveContext()?.filename || '');
+        const sLine = Number(args.start_line ?? 1);
+        const eLine = Number(args.end_line ?? sLine + 200);
+        const res = this.codeStudio.readFileLines(p, sLine, eLine);
+        stepsLog.push({ icon: '📖', label: `Ревьюер читает ${res.path} (${res.startLine}–${res.endLine})`, ok: res.ok });
+        toolObs.push(`[tool_result: read_file]\n${res.ok ? res.text : res.error}`);
+        this.pushAgentStep(
+          { role: 'reviewer', phase: 'observing', tool: 'files', title: `read_file ${res.path}`, detail: `стр. ${res.startLine}–${res.endLine}`, ok: res.ok },
+          { toolDirection: 'return' },
+        );
+      } else if (name === 'search_in_file') {
+        const p = String(args.path || this.codeStudio.getActiveContext()?.filename || '');
+        const q = String(args.query || '');
+        const res = this.codeStudio.searchInFile(p, q);
+        stepsLog.push({ icon: '🔎', label: `Ревьюер ищет «${q.slice(0, 24)}» (${res.matchCount})`, ok: res.ok });
+        toolObs.push(`[tool_result: search_in_file]\n${res.text}`);
+        this.pushAgentStep(
+          { role: 'reviewer', phase: 'observing', tool: 'files', title: `search «${q.slice(0, 20)}»`, detail: `${res.matchCount} совп.`, ok: res.ok },
+          { toolDirection: 'return' },
+        );
+      } else if (name === 'list_files') {
+        toolObs.push(`[tool_result: list_files]\n${this.codeStudio.getWorkspaceOverview()}`);
+      }
+    }
+
+    const hasExplicitVerdict = /<verdict\b[^>]*status\s*=\s*["']?(APPROVE|REVISE)["']?[^>]*>[\s\S]*?<\/verdict>/i.test(
+      answer,
+    );
+
+    if (toolObs.length > 0 && !hasExplicitVerdict && this.agentStepCount < this.maxAgentSteps && !this.autoFixCancelled) {
+      this.agentStepCount += 1;
+      this.updateChatMessagesView();
+      await this.runPrompt(
+        toolObs.join('\n\n') + '\n\nТеперь вынеси итоговый вердикт: <verdict status="APPROVE">...</verdict> или <verdict status="REVISE">...</verdict>.',
+        false,
+        {
+          agentRole: 'reviewer',
+          isAgentStep: true,
+          displayPrompt: `👁 Ревьюер изучил код → выносит вердикт...`,
+        },
+      );
+      return;
+    }
+
+    const verdict = this.parseReviewerVerdict(answer) || { status: 'APPROVE', body: 'Проверка завершена.' };
+    liveTurnRef.reviewVerdict = verdict;
+    this.updateChatMessagesView();
+
+    const fname = this.codeStudio.getActiveContext()?.filename || 'файл';
+
+    if (verdict.status === 'APPROVE') {
+      this.pushAgentStep(
+        {
+          role: 'reviewer',
+          phase: 'approved',
+          tool: null,
+          title: `✓ APPROVE · ${fname}`,
+          detail: verdict.body.slice(0, 140),
+          ok: true,
+          verdict: 'APPROVE',
+          tokensUsed: liveTurnRef.tokenCount || 0,
+          handoffTo: 'coder',
+        },
+        {
+          handoffFrom: 'reviewer',
+          handoffTo: 'coder',
+          handoffLabel: '✓ Одобрено (APPROVE)',
+          handoffStamp: Date.now(),
+          activeTool: null,
+          toolDirection: 'idle',
+        },
+      );
+      this.codeStudio.setAutoFixStatus('passed', `✓ Кодер + Ревьюер: ОДОБРЕНО (APPROVE) · ${fname}`);
+      this.agentStepCount = 0;
+      this.reviewRound = 0;
+      return;
+    }
+
+    if (this.reviewRound >= this.maxReviewRounds || this.agentStepCount >= this.maxAgentSteps || this.autoFixCancelled) {
+      this.pushAgentStep({
+        role: 'reviewer',
+        phase: 'revise',
+        tool: null,
+        title: `⚠ REVISE (лимит раундов)`,
+        detail: verdict.body.slice(0, 140),
+        ok: false,
+        verdict: 'REVISE',
+        tokensUsed: liveTurnRef.tokenCount || 0,
+      });
+      this.codeStudio.setAutoFixStatus('failed', `⚠ Ревьюер отметил замечания (достигнут лимит ${this.maxReviewRounds} раундов)`);
+      return;
+    }
+
+    this.reviewRound += 1;
+    this.agentStepCount += 1;
+    const round = this.reviewRound;
+    this.pushAgentStep(
+      {
+        role: 'reviewer',
+        phase: 'revise',
+        tool: null,
+        title: `⚠ REVISE → Кодеру (${round}/${this.maxReviewRounds})`,
+        detail: verdict.body.slice(0, 160),
+        ok: false,
+        verdict: 'REVISE',
+        tokensUsed: liveTurnRef.tokenCount || 0,
+        handoffTo: 'coder',
+      },
+      {
+        handoffFrom: 'reviewer',
+        handoffTo: 'coder',
+        handoffLabel: `⚠ Замечания REVISE (${round}/${this.maxReviewRounds})`,
+        handoffStamp: Date.now(),
+        activeTool: null,
+        toolDirection: 'idle',
+      },
+    );
+    this.codeStudio.setAutoFixStatus(
+      'fixing',
+      `👁 Ревьюер → ⚡ Кодер (раунд ${round}/${this.maxReviewRounds}): переданы замечания на точечную правку...`,
+    );
+
+    const revisePrompt = [
+      `Агент-РЕВЬЮЕР проверил файл \`${fname}\` (${targetRuntime}) и вернул статус REVISE (раунд ${round}/${this.maxReviewRounds}).`,
+      'Замечания Ревьюера:',
+      verdict.body,
+      '',
+      `Внеси точечную правку через <edit_file path="${fname}"> (при необходимости сначала прочитай нужные строки через <read_file .../>). НЕ переписывай весь файл заново!`,
+    ].join('\n');
+
+    await this.runPrompt(revisePrompt, false, {
+      agentRole: 'coder',
+      isAgentStep: true,
+      displayPrompt: `👁 Ревьюер → ⚡ Кодер (REVISE ${round}/${this.maxReviewRounds}):\n${verdict.body.slice(0, 240)}`,
+    });
+  }
+
   private buildCodeSystemPrompt(
     runtime: SandboxRuntime,
     filename: string,
@@ -1398,6 +1824,7 @@ export class AppUI {
       editorLines?: number;
       isPatchTurn?: boolean;
       truncated?: boolean;
+      tokenCount?: number;
       toolSteps?: Array<{
         icon: string;
         label: string;
@@ -1623,6 +2050,18 @@ export class AppUI {
     // 5) If model only called read_file / search_in_file / list_files (and didn't edit or run yet), hand observations right back!
     if (needsFollowupTurn && !didModifyCode && !explicitRunRequested) {
       this.updateChatMessagesView();
+      this.pushAgentStep(
+        {
+          role: 'coder',
+          phase: 'observing',
+          tool: 'files',
+          title: stepsLog.at(-1)?.label || 'Чтение файла',
+          detail: `${toolObservations.length} инструмент(а)`,
+          ok: true,
+          tokensUsed: liveTurnRef.tokenCount || 0,
+        },
+        { toolDirection: 'return' },
+      );
       if (this.agentStepCount >= this.maxAgentSteps || this.autoFixCancelled) {
         this.codeStudio.setAutoFixStatus('failed', `⚠ Достигнут лимит шагов агента (${this.maxAgentSteps})`);
         return;
@@ -1639,6 +2078,7 @@ export class AppUI {
           '\n\nТеперь внеси нужную точечную правку через <edit_file ...> (или вызови ещё один инструмент, если нужно прочитать другие строки).',
         false,
         {
+          agentRole: 'coder',
           isAgentStep: true,
           displayPrompt: `🔧 Шаг агента ${stepNo}/${this.maxAgentSteps}: ${labelsSummary}`,
         },
@@ -1659,7 +2099,23 @@ export class AppUI {
     const ctxNow = this.codeStudio.getActiveContext();
     const fname = ctxNow?.filename || 'code';
     const rt = ctxNow?.runtime || targetRuntime;
-    const captureShot = explicitWantShot || (hasVision && (rt === 'web' || rt === 'rust' || rt === 'python'));
+    const captureShot =
+      explicitWantShot ||
+      this.multiAgentEnabled ||
+      (hasVision && (rt === 'web' || rt === 'rust' || rt === 'python'));
+
+    this.pushAgentStep(
+      {
+        role: 'coder',
+        phase: 'executing',
+        tool: 'sandbox',
+        title: `Запуск ${fname}`,
+        detail: rt === 'rust' ? 'rustc -O + #[test]' : rt,
+        ok: true,
+        tokensUsed: liveTurnRef.tokenCount || 0,
+      },
+      { toolDirection: 'exec' },
+    );
 
     this.codeStudio.setAutoFixStatus(
       'testing',
@@ -1669,6 +2125,10 @@ export class AppUI {
     if (runRes.aborted || this.autoFixCancelled) {
       this.codeStudio.setAutoFixStatus(null);
       return;
+    }
+
+    if (runRes.screenshotDataUrl) {
+      this.pushPreviewScreenshotToVision3D(runRes.screenshotDataUrl);
     }
 
     const telemetryTxt = runRes.telemetry ? this.codeStudio.formatTelemetrySummary(runRes.telemetry) : '';
@@ -1692,8 +2152,20 @@ export class AppUI {
     this.updateChatMessagesView();
 
     const runOk = runRes.ok && !zeroCanvas;
+    this.pushAgentStep(
+      {
+        role: 'coder',
+        phase: runOk ? 'observing' : 'revise',
+        tool: runRes.screenshotDataUrl ? 'vision' : 'sandbox',
+        title: runOk ? `Превью OK · ${fname}` : `Ошибка код ${runRes.exitCode}`,
+        detail: runBadgeDetail,
+        ok: runOk,
+        durationMs: runRes.durationMs,
+        screenshotUrl: runRes.screenshotDataUrl || null,
+      },
+      { toolDirection: 'return', toolStatusOk: runOk },
+    );
 
-    // Build rich observation if model explicitly asked for run_and_inspect OR if an error/blank-canvas happened!
     if (explicitRunRequested || !runOk || needsFollowupTurn) {
       if (runOk && !explicitRunRequested && !needsFollowupTurn) {
         // clean pass!
@@ -1717,7 +2189,6 @@ export class AppUI {
           return;
         }
 
-        // Automatically attach exact numbered lines around any reported line number!
         let nearErrorCode = '';
         const errTxt = runRes.errorSummary.trim();
         const lineHit = errTxt.match(/(?:line\s+|:\s*)(\d{1,5})/i);
@@ -1777,6 +2248,7 @@ export class AppUI {
           : runBadgeDetail;
 
         await this.runPrompt(obsParts.join('\n'), false, {
+          agentRole: 'coder',
           isAutoFix: !runOk,
           isAgentStep: true,
           attachImageDataUrl: followupScreenshot,
@@ -1788,7 +2260,64 @@ export class AppUI {
       }
     }
 
-    // Clean pass!
+    // MULTI-AGENT HANDOFF: Coder passed sandbox -> independent REVIEWER audits code + telemetry + Vision screenshot!
+    if (
+      this.multiAgentEnabled &&
+      this.reviewRound < this.maxReviewRounds &&
+      this.agentStepCount < this.maxAgentSteps &&
+      !this.autoFixCancelled
+    ) {
+      const reviewShot = hasVision ? runRes.screenshotDataUrl || null : null;
+      this.pushAgentStep(
+        {
+          role: 'coder',
+          phase: 'reviewing',
+          tool: reviewShot ? 'vision' : null,
+          title: `Кодер → Ревьюер · ${fname}`,
+          detail: runBadgeDetail,
+          ok: true,
+          handoffTo: 'reviewer',
+          screenshotUrl: reviewShot,
+        },
+        {
+          handoffFrom: 'coder',
+          handoffTo: 'reviewer',
+          handoffLabel: `→ На ревью (${fname})`,
+          handoffStamp: Date.now(),
+          activeRole: 'reviewer',
+          phase: 'reviewing',
+          activeTool: reviewShot ? 'vision' : null,
+          toolDirection: reviewShot ? 'return' : 'idle',
+        },
+      );
+      this.codeStudio.setAutoFixStatus(
+        'testing',
+        `👁 Агент-Ревьюер проверяет ${fname}${reviewShot ? ' + скриншот превью (Vision)' : ''}...`,
+      );
+
+      const reviewReq = [
+        `Исходная задача пользователя: ${this.currentUserTaskGoal || promptHint}`,
+        `Файл на проверке: ${fname} (${rt})`,
+        `Результат запуска в песочнице: код ${runRes.exitCode} · ${runRes.durationMs} мс`,
+        telemetryTxt ? `Телеметрия окна превью:\n${telemetryTxt}` : '',
+        runRes.stdout.trim() ? `STDOUT:\n${runRes.stdout.trim().slice(-900)}` : '',
+        blankCanvas ? '⚠ Внимание: canvas сейчас почти однотонный (проверь, рисуется ли контент сразу или только по клику).' : '',
+        reviewShot ? 'К сообщению приложен реальный скриншот окна превью — оцени его глазами!' : '',
+        '',
+        'Проведи ревью кода и результата. Верни <verdict status="APPROVE">...</verdict> или <verdict status="REVISE">...</verdict> (при необходимости сначала вызови <read_file .../>).',
+      ]
+        .filter(Boolean)
+        .join('\n');
+
+      await this.runPrompt(reviewReq, false, {
+        agentRole: 'reviewer',
+        isAgentStep: true,
+        attachImageDataUrl: reviewShot,
+        displayPrompt: `⚡ Кодер → 👁 Ревьюер · проверка ${fname} (${runBadgeDetail})${reviewShot ? ' + Vision' : ''}`,
+      });
+      return;
+    }
+
     const stepsDone = this.agentStepCount;
     this.agentStepCount = 0;
     this.autoFixAttempt = 0;
@@ -1796,6 +2325,17 @@ export class AppUI {
       stepsDone > 0
         ? `✓ Проверено и исправлено (${stepsDone} шаг.) · ${runBadgeDetail}`
         : `✓ Авто-тест пройден · ${runBadgeDetail}`;
+    this.pushAgentStep(
+      {
+        role: 'coder',
+        phase: 'approved',
+        tool: null,
+        title: `✓ Готово · ${fname}`,
+        detail: runBadgeDetail,
+        ok: true,
+      },
+      { activeTool: null, toolDirection: 'idle' },
+    );
     this.codeStudio.setAutoFixStatus('passed', passMsg);
   }
 
@@ -1805,6 +2345,7 @@ export class AppUI {
     options?: {
       isAutoFix?: boolean;
       isAgentStep?: boolean;
+      agentRole?: AgentRole;
       displayPrompt?: string;
       attachImageDataUrl?: string | null;
     },
@@ -1817,12 +2358,20 @@ export class AppUI {
     const displayPromptText = options?.displayPrompt?.trim() || effectivePrompt;
     const isAutoFixTurn = Boolean(options?.isAutoFix);
     const isAgentStepTurn = Boolean(options?.isAgentStep) || isAutoFixTurn;
+    const turnAgentRole: AgentRole = options?.agentRole ?? 'coder';
 
     if (!isAgentStepTurn) {
       this.autoFixAttempt = 0;
       this.agentStepCount = 0;
+      this.reviewRound = 0;
+      this.reviewerHistory = [];
       this.autoFixCancelled = false;
+      this.currentUserTaskGoal = effectivePrompt.slice(0, 1200);
       this.codeStudio?.setAutoFixStatus(null);
+      if (this.mode === 'code') {
+        this.agentSceneState.agents.coder.verdict = null;
+        this.agentSceneState.agents.reviewer.verdict = null;
+      }
     }
 
     if (this.info.active_profile === 'unloaded' || this.info.model_config.unloaded) {
@@ -1867,22 +2416,27 @@ export class AppUI {
 
     const historyLimit = genOriginMode === 'code' ? 10 : 8;
     const recentSlice = completedPrior.slice(-historyLimit);
-    const historyPayload = this.memoryEnabled
-      ? recentSlice.map((t, idx) => {
-          const isRecentAgentStep = idx >= recentSlice.length - 4 && Boolean(t.isAgentStep);
-          const rawUserPrompt = t.apiPrompt || t.prompt;
-          const userOut = isRecentAgentStep ? rawUserPrompt.slice(0, 18000) : rawUserPrompt.slice(0, 1200);
-          if (genOriginMode === 'code' && t.editorFilePath && t.fullAnswer.length > 600) {
-            const p = this.parseStreamingCodeResponse(t.fullAnswer);
-            const note = p.isPatch
-              ? `[Применена точечная правка в ${t.editorFilePath}]`
-              : `[Код записан во вкладку ${t.editorFilePath} (${t.editorLines ?? p.lineCount} стр.)]`;
-            const summary = [p.proseBefore, note, p.proseAfter].filter(Boolean).join('\n').slice(0, 1200);
-            return { prompt: userOut, answer: summary };
-          }
-          return { prompt: userOut, answer: t.fullAnswer.slice(0, 6000) };
-        })
-      : [];
+    const historyPayload =
+      genOriginMode === 'code' && turnAgentRole === 'reviewer'
+        ? this.reviewerHistory.slice(-6)
+        : this.memoryEnabled
+          ? recentSlice
+              .filter((t) => genOriginMode !== 'code' || (t.agentRole ?? 'coder') === 'coder')
+              .map((t, idx, arr) => {
+                const isRecentAgentStep = idx >= arr.length - 4 && Boolean(t.isAgentStep);
+                const rawUserPrompt = t.apiPrompt || t.prompt;
+                const userOut = isRecentAgentStep ? rawUserPrompt.slice(0, 18000) : rawUserPrompt.slice(0, 1200);
+                if (genOriginMode === 'code' && t.editorFilePath && t.fullAnswer.length > 600) {
+                  const p = this.parseStreamingCodeResponse(t.fullAnswer);
+                  const note = p.isPatch
+                    ? `[Применена точечная правка в ${t.editorFilePath}]`
+                    : `[Код записан во вкладку ${t.editorFilePath} (${t.editorLines ?? p.lineCount} стр.)]`;
+                  const summary = [p.proseBefore, note, p.proseAfter].filter(Boolean).join('\n').slice(0, 1200);
+                  return { prompt: userOut, answer: summary };
+                }
+                return { prompt: userOut, answer: t.fullAnswer.slice(0, 6000) };
+              })
+          : [];
 
     if (this.liveTokTimer !== null) {
       window.clearTimeout(this.liveTokTimer);
@@ -1937,6 +2491,8 @@ export class AppUI {
       tokenCount: undefined as number | undefined,
       tokPerSec: undefined as number | undefined,
       codeRuntime: genOriginMode === 'code' ? activeCodeRuntime : undefined,
+      agentRole: genOriginMode === 'code' ? turnAgentRole : undefined,
+      reviewVerdict: null as { status: 'APPROVE' | 'REVISE'; body: string } | null,
       isAutoFix: isAutoFixTurn,
       isAgentStep: isAgentStepTurn,
       editorFilePath: undefined as string | undefined,
@@ -1985,13 +2541,30 @@ export class AppUI {
             : activeCodeRuntime === 'node'
               ? 'index.js'
               : 'main.py');
-      const codeSys = this.buildCodeSystemPrompt(
-        activeCodeRuntime,
-        fname,
-        this.attachCodeContext || isAgentStepTurn,
-      );
+      const codeSys =
+        turnAgentRole === 'reviewer'
+          ? this.buildReviewerSystemPrompt(activeCodeRuntime, fname)
+          : this.buildCodeSystemPrompt(
+              activeCodeRuntime,
+              fname,
+              this.attachCodeContext || isAgentStepTurn,
+            );
       effSystemPrompt = (effSystemPrompt ? `${effSystemPrompt}\n\n` : '') + codeSys;
-      effMaxTokens = Math.max(this.maxNewTokens, 8192);
+      effMaxTokens = turnAgentRole === 'reviewer' ? Math.max(this.maxNewTokens, 2048) : Math.max(this.maxNewTokens, 8192);
+
+      const agCap = this.agentSceneState.agents[turnAgentRole];
+      agCap.turns += 1;
+      agCap.status = turnAgentRole === 'reviewer' ? 'Ревью + Vision' : isAutoFixTurn ? 'Авто-фикс' : 'Думает / Кодит';
+      const estPromptToks = Math.round((effSystemPrompt.length + effectivePrompt.length) / 3.8);
+      agCap.kvTokens = Math.max(agCap.kvTokens, estPromptToks);
+      agCap.kvMb = Number(((agCap.kvTokens * 42) / 1024).toFixed(2));
+      this.syncAgentScene({
+        visible: true,
+        activeRole: turnAgentRole,
+        phase: turnAgentRole === 'reviewer' ? 'reviewing' : isAutoFixTurn ? 'revise' : 'coding',
+        activeTool: attachedImg && turnAgentRole === 'reviewer' ? 'vision' : null,
+        toolDirection: attachedImg && turnAgentRole === 'reviewer' ? 'return' : 'idle',
+      });
     }
 
     // Live editor-streaming state for Coding Studio (streams full code straight into a new editor tab!)
@@ -2004,6 +2577,14 @@ export class AppUI {
 
     const handleLiveCodeRouting = (fullText: string) => {
       if (genOriginMode !== 'code') return;
+      if (turnAgentRole === 'reviewer') {
+        const now = performance.now();
+        if (now - lastChatPaintMs > 90) {
+          lastChatPaintMs = now;
+          this.updateChatMessagesView();
+        }
+        return;
+      }
       const parsed = this.parseStreamingCodeResponse(fullText);
       const genDur = this.genFirstTokenMs > 0 ? Math.max(0.05, (performance.now() - this.genFirstTokenMs) / 1000) : 0.1;
       const rateStr = this.genTokenCount > 2 ? `${(this.genTokenCount / genDur).toFixed(1)} t/s` : '';
@@ -2023,6 +2604,13 @@ export class AppUI {
               : this.codeStudio.pickNewFilename(targetRt, effectivePrompt, parsed.explicitFilename);
           liveTurn.editorFilePath = chosenName;
           this.genStageLabel = `Пишет в ${chosenName}`;
+          this.syncAgentScene({
+            activeRole: 'coder',
+            phase: 'coding',
+            activeTool: 'editor',
+            toolDirection: 'out',
+            toolStatusOk: true,
+          });
           liveTabPromise = this.codeStudio
             .beginLiveCodeTab(chosenName, targetRt, isAutoFixTurn)
             .then((actualName) => {
@@ -2229,15 +2817,19 @@ export class AppUI {
             this.renderInspector();
             if (genOriginMode === 'code' || this.autoApplyNextCodeReply) {
               this.autoApplyNextCodeReply = false;
-              void this.handleCodeReplyAndAutoTest(
-                evt.answer,
-                activeCodeRuntime,
-                isAutoFixTurn,
-                liveTurn,
-                liveTabPromise,
-                effectivePrompt,
-                wasTruncated,
-              );
+              if (turnAgentRole === 'reviewer') {
+                void this.handleReviewerReply(evt.answer, activeCodeRuntime, liveTurn, effectivePrompt);
+              } else {
+                void this.handleCodeReplyAndAutoTest(
+                  evt.answer,
+                  activeCodeRuntime,
+                  isAutoFixTurn,
+                  liveTurn,
+                  liveTabPromise,
+                  effectivePrompt,
+                  wasTruncated,
+                );
+              }
             }
           },
         },
@@ -2542,6 +3134,7 @@ export class AppUI {
       { key: 'samplingPlane', label: 'Плоскость среза Top-P / Min-P', color: '#fb7185' },
       { key: 'rag', label: 'Колонна RAG и заземление', color: '#c084fc' },
       { key: 'attribution', label: 'Вклад Δh (Attention ⇄ MoE)', color: '#38bdf8' },
+      { key: 'agents', label: 'Агенты (Кодер+Ревьюер) и Инструменты', color: '#34d399' },
     ];
     const allVisItems = [...baseVisItems, ...advVisItems];
     const enabledCount = allVisItems.filter((it) => this.visConfig[it.key]).length;
@@ -2565,7 +3158,7 @@ export class AppUI {
             <span>${enabledCount}/${allVisItems.length}</span>
           </div>
           <div class="vis-presets-row">
-            <button class="vis-preset-btn" data-vpreset="all">Все (18)</button>
+            <button class="vis-preset-btn" data-vpreset="all">Все (19)</button>
             <button class="vis-preset-btn" data-vpreset="classic">Базовый (10)</button>
             <button class="vis-preset-btn" data-vpreset="attn_kv">Attention+KV+RAG</button>
             <button class="vis-preset-btn" data-vpreset="moe_only">MoE + Атлас 128</button>
@@ -2577,7 +3170,7 @@ export class AppUI {
             <div class="vis-toggle-list">
               ${baseVisItems.map(renderToggleRow).join('')}
             </div>
-            <div class="vis-group-title" style="margin-top:9px;color:#7dd3fc;">Продвинутые приёмы LLM (${advVisItems.filter((i) => this.visConfig[i.key]).length}/8)</div>
+            <div class="vis-group-title" style="margin-top:9px;color:#7dd3fc;">Продвинутые приёмы LLM и Агенты (${advVisItems.filter((i) => this.visConfig[i.key]).length}/9)</div>
             <div class="vis-toggle-list">
               ${advVisItems.map(renderToggleRow).join('')}
             </div>
@@ -2688,6 +3281,9 @@ export class AppUI {
             } catch (sceneErr) {
               console.error('Scene sync on tab switch:', sceneErr);
             }
+          }
+          if (this.mode === 'inference' && this.agentTimeline.length > 0) {
+            this.syncAgentScene({ visible: true }, true);
           }
         }
         // Only re-run automatically when toggling Fault Lab on/off while idle (never mid-generation, never for code<->inference!)
@@ -2847,6 +3443,7 @@ export class AppUI {
             rag: true,
             attribution: true,
             loopCore: true,
+            agents: true,
           };
         } else if (p === 'classic') {
           this.visConfig = {
@@ -2868,6 +3465,7 @@ export class AppUI {
             rag: false,
             attribution: false,
             loopCore: false,
+            agents: false,
           };
         } else if (p === 'attn_kv') {
           this.visConfig = {
@@ -2889,6 +3487,7 @@ export class AppUI {
             rag: true,
             attribution: true,
             loopCore: true,
+            agents: true,
           };
         } else if (p === 'moe_only') {
           this.visConfig = {
@@ -2910,6 +3509,7 @@ export class AppUI {
             rag: false,
             attribution: true,
             loopCore: true,
+            agents: false,
           };
         } else if (p === 'sampling') {
           this.visConfig = {
@@ -2931,6 +3531,7 @@ export class AppUI {
             rag: false,
             attribution: false,
             loopCore: false,
+            agents: false,
           };
         } else if (p === 'minimal') {
           this.visConfig = {
@@ -2952,6 +3553,7 @@ export class AppUI {
             rag: true,
             attribution: false,
             loopCore: true,
+            agents: true,
           };
         }
         applyVisChange();
@@ -3121,6 +3723,15 @@ export class AppUI {
                 <span class="ag-thinking-text" id="ag-live-thinking-text">${this.escapeHtml(liveTxt)}</span>
               </div>
             `;
+          } else if (turn.agentRole === 'reviewer' && /<verdict\b/i.test(turn.fullAnswer)) {
+            const beforeVerdict = turn.fullAnswer.split(/<verdict\b/i)[0].trim();
+            botBody = `
+              ${beforeVerdict ? `<div class="chat-code-prose">${this.escapeHtml(beforeVerdict)}</div>` : ''}
+              <div class="chat-tool-pill is-live" style="border-color:rgba(192,132,252,0.5);color:#e9d5ff;">
+                <span class="gen-spinner sm"></span>
+                <span>👁 Ревьюер формирует итоговый вердикт (APPROVE / REVISE)...</span>
+              </div>
+            `;
           } else if (parsed.isToolOnly) {
             const proseHtml = parsed.cleanProse
               ? `<div class="chat-code-prose">${this.escapeHtml(parsed.cleanProse)}</div>`
@@ -3185,7 +3796,19 @@ export class AppUI {
                   .join('')}</div>`
               : '';
 
-          if (hunks.length > 0) {
+          if (turn.agentRole === 'reviewer' && turn.reviewVerdict) {
+            const v = turn.reviewVerdict;
+            const isOk = v.status === 'APPROVE';
+            botBody = `
+              <div class="chat-verdict-card ${isOk ? 'approve' : 'revise'}">
+                <div class="chat-verdict-head">
+                  <span>${isOk ? '✓ APPROVE · Принято Ревьюером' : '⚠ REVISE · Передано Кодеру на доработку'}</span>
+                </div>
+                <div class="chat-verdict-body">${this.escapeHtml(v.body)}</div>
+              </div>
+              ${toolStepsHtml}
+            `;
+          } else if (hunks.length > 0) {
             const pIdx = this.chatPatchBlocks.length;
             this.chatPatchBlocks.push(hunks);
             const fname = turn.editorFilePath || 'файл';
@@ -3311,12 +3934,19 @@ export class AppUI {
           ? `🔧 Инструмент IDE${turn.imageDataUrl ? ' · 👁 Vision' : ''}`
           : `Вы${turn.imageDataUrl ? ' · 🖼 Vision' : ''}`;
 
+      const assistantBadge =
+        turn.agentRole === 'reviewer'
+          ? '<span style="color:#d8b4fe;">👁 РЕВЬЮЕР · QA</span>'
+          : turn.codeRuntime !== undefined
+            ? '<span style="color:#7dd3fc;">⚡ КОДЕР · DK NEURO</span>'
+            : '<span>DK NEURO</span>';
+
       return `
-        <div class="ag-turn ${isSystemStep ? 'is-autofix' : ''}">
+        <div class="ag-turn ${isSystemStep ? 'is-autofix' : ''} ${turn.agentRole === 'reviewer' ? 'is-reviewer' : ''}">
           <div class="ag-role user ${isSystemStep ? 'autofix' : ''}"><span>${userRoleLbl}</span></div>
           <div class="ag-user-msg ${isSystemStep ? 'autofix' : ''}">${imgThumbHtml}${this.escapeHtml(turn.prompt)}</div>
-          <div class="ag-role assistant ${turn.isFault ? 'fault' : ''}">
-            <span>DK NEURO</span>
+          <div class="ag-role assistant ${turn.isFault ? 'fault' : ''} ${turn.agentRole === 'reviewer' ? 'reviewer' : ''}">
+            ${assistantBadge}
             ${turn.faultName ? `<span>⚡ ${this.escapeHtml(turn.faultName)}</span>` : roleMetaHtml}
           </div>
           <div class="ag-bot-msg ${turn.isFault ? 'fault' : ''}">${botBody}</div>
@@ -4484,6 +5114,122 @@ export class AppUI {
 
     let liveHtml = '';
 
+    if (this.inspected.kind === 'agent_capsule') {
+      const role: AgentRole = this.inspected.agentRole || this.agentSceneState.activeRole || 'coder';
+      const cap = this.agentSceneState.agents[role];
+      const otherRole: AgentRole = role === 'coder' ? 'reviewer' : 'coder';
+      const other = this.agentSceneState.agents[otherRole];
+      const isAct = this.agentSceneState.activeRole === role && this.agentSceneState.phase !== 'idle';
+      const roleSteps = this.agentTimeline.filter((st) => st.role === role).slice(-6);
+      const stepsHtml =
+        roleSteps.length > 0
+          ? roleSteps
+              .map(
+                (st) => `
+                  <div class="insp-agent-step ${st.ok ? 'ok' : 'err'}">
+                    <span class="ias-id">#${st.id}</span>
+                    <span class="ias-txt">${this.escapeHtml(st.title)}</span>
+                    ${st.detail ? `<span class="ias-det">${this.escapeHtml(st.detail)}</span>` : ''}
+                  </div>
+                `,
+              )
+              .join('')
+          : `<p class="insp-text">Пока нет выполненных шагов — отправьте задачу в «Код · Песочница».</p>`;
+
+      this.inspectorBodyEl.innerHTML = `
+        <div class="hud-block">
+          <div class="insp-title" style="color:${role === 'reviewer' ? '#d8b4fe' : '#38bdf8'};">
+            ${role === 'reviewer' ? '👁 Агент · РЕВЬЮЕР (QA + Vision)' : '⚡ Агент · КОДЕР (IDE-разработчик)'}
+          </div>
+          <div class="insp-term">Shared Weights (1 GPU) + Isolated KV-Cache Persona</div>
+
+          <div class="hud-label"><span>Как это устроено на железе</span></div>
+          <p class="insp-text">
+            В памяти GPU лежит <strong>одна общая башня весов</strong> модели, а у каждого агента — <strong>свой системный промпт и изолированный KV-Cache</strong>. При передаче хода контекстная шина переключает активную капсулу на общую башню.
+          </p>
+
+          <div class="insp-section">
+            <div class="hud-label">
+              <span>Состояние капсулы</span>
+              <span style="font-family:var(--font-mono);color:${isAct ? '#6ee7b7' : '#94a3b8'};">${isAct ? '● ВЛАДЕЕТ GPU' : '○ ОЖИДАНИЕ'}</span>
+            </div>
+            <div class="insp-stat-grid">
+              <div class="insp-stat"><span>KV-Cache агента</span><strong>${cap.kvTokens} ток (${cap.kvMb.toFixed(1)} МБ)</strong></div>
+              <div class="insp-stat"><span>Ходов / Инструм.</span><strong>${cap.turns} / ${cap.toolCalls}</strong></div>
+              <div class="insp-stat"><span>Статус</span><strong>${this.escapeHtml(cap.status)}</strong></div>
+              <div class="insp-stat"><span>Напарник (${other.title})</span><strong>${other.kvTokens} ток</strong></div>
+            </div>
+          </div>
+
+          <div class="insp-section">
+            <div class="hud-label"><span>Последние действия (${roleSteps.length})</span></div>
+            ${stepsHtml}
+          </div>
+        </div>
+      `;
+      return;
+    }
+
+    if (this.inspected.kind === 'agent_tool') {
+      const tk: AgentToolNodeKind = this.inspected.agentToolKind || 'sandbox';
+      const toolInfoMap: Record<AgentToolNodeKind, { title: string; color: string; desc: string; proto: string }> = {
+        files: {
+          title: '📖 Инструмент · Файлы (read_file / search)',
+          color: '#38bdf8',
+          desc: 'Позволяет и Кодеру, и Ревьюеру читать любые пронумерованные диапазоны строк и искать функции по всему проекту без обрезки файла.',
+          proto: '<read_file path="..." start_line="1" end_line="220" />',
+        },
+        editor: {
+          title: '✦ Инструмент · Редактор (edit_file / create_file)',
+          color: '#34d399',
+          desc: 'Открывает новые вкладки с потоковой записью кода и вносит точечные правки прямо в файл по SEARCH/REPLACE или номерам строк.',
+          proto: '<edit_file path="..." start_line="42" end_line="50">',
+        },
+        sandbox: {
+          title: '▶ Инструмент · Песочница (run_and_inspect)',
+          color: '#f59e0b',
+          desc: 'Изолированное исполнение (macOS Seatbelt для Python/Node/Rust + rustc --test и iframe для HTML/Three.js) с замером DOM/Canvas, FPS и ошибок.',
+          proto: '<run_and_inspect capture_screenshot="true" />',
+        },
+        vision: {
+          title: '👁 Инструмент · Vision Превью (mmproj)',
+          color: '#a78bfa',
+          desc: 'Снимает реальный скриншот 2D Canvas, Three.js WebGL, matplotlib или Rust SVG/PNG и подаёт его в ViT-энкодер модели (VisionStage3D) для визуального аудита.',
+          proto: 'Canvas/SVG → JPEG 640px → ViT patches → mmproj → L1',
+        },
+      };
+      const ti = toolInfoMap[tk];
+      const stepObj =
+        this.inspected.agentStepIdx !== undefined
+          ? this.agentTimeline[this.inspected.agentStepIdx]
+          : this.agentTimeline.filter((s) => s.tool === tk).at(-1);
+      const shotHtml = stepObj?.screenshotUrl
+        ? `<div class="chat-tool-shot-wrap" style="margin-top:8px;"><img src="${stepObj.screenshotUrl}" class="chat-tool-shot" alt="Скриншот превью" /></div>`
+        : '';
+
+      this.inspectorBodyEl.innerHTML = `
+        <div class="hud-block">
+          <div class="insp-title" style="color:${ti.color};">${ti.title}</div>
+          <div class="insp-term">Closed Agent Feedback Loop · LM Head → Tool → KV-Cache</div>
+          <p class="insp-text">${ti.desc}</p>
+          <div class="formula-line">${this.escapeHtml(ti.proto)}</div>
+          ${
+            stepObj
+              ? `
+                <div class="insp-section">
+                  <div class="hud-label"><span>Последний вызов (Шаг #${stepObj.id})</span><span style="color:${stepObj.ok ? '#6ee7b7' : '#fda4af'};">${stepObj.ok ? '✓ OK' : '✕ ERR'}</span></div>
+                  <div style="font-family:var(--font-mono);font-size:11.5px;color:#e2e8f0;">${this.escapeHtml(stepObj.title)}</div>
+                  <div style="font-family:var(--font-mono);font-size:10.5px;color:#94a3b8;margin-top:3px;">${this.escapeHtml(stepObj.detail)}</div>
+                  ${shotHtml}
+                </div>
+              `
+              : ''
+          }
+        </div>
+      `;
+      return;
+    }
+
     if (this.inspected.kind === 'vision') {
       const vInfo = this.trace?.vision_init || this.activeVisionInfo || this.pendingVisionInfo;
       const vStep = step?.vision;
@@ -5092,7 +5838,46 @@ export class AppUI {
     }
   }
 
+  private buildAgentTimelineBarHtml(): string {
+    if (this.agentTimeline.length === 0) return '';
+    const pills = this.agentTimeline
+      .slice(-14)
+      .map((st) => {
+        const realIdx = this.agentTimeline.indexOf(st);
+        const sel = realIdx === this.selectedTimelineIdx;
+        const roleCls = st.role === 'reviewer' ? 'rev' : 'cod';
+        const roleShort = st.role === 'reviewer' ? 'Р' : 'К';
+        return `
+          <button
+            class="ag-tl-pill ${roleCls} ${st.ok ? 'ok' : 'err'} ${sel ? 'active' : ''}"
+            data-ag-step="${realIdx}"
+            title="${this.escapeAttr(`${st.role === 'reviewer' ? 'Ревьюер' : 'Кодер'} · ${st.title}${st.detail ? ' — ' + st.detail : ''}`)}"
+          >
+            <span class="ag-tl-role">${roleShort}${st.id}</span>
+            <span>${this.escapeHtml(st.title.slice(0, 26))}</span>
+          </button>
+        `;
+      })
+      .join('<span class="ag-tl-arrow">→</span>');
+    return `
+      <div class="agent-timeline-bar">
+        <span class="ag-tl-head">АГЕНТЫ</span>
+        <div class="ag-tl-scroll">${pills}</div>
+      </div>
+    `;
+  }
+
+  private bindAgentTimelineEvents(): void {
+    this.bottomTimelineEl.querySelectorAll<HTMLButtonElement>('[data-ag-step]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const idx = parseInt(btn.dataset.agStep || '-1', 10);
+        if (idx >= 0) this.replayAgentStepIn3D(idx);
+      });
+    });
+  }
+
   private renderBottomDock(): void {
+    const agentBarHtml = this.buildAgentTimelineBarHtml();
     if (!this.trace || this.trace.steps.length === 0) {
       if (this.isGenerating) {
         const promptItems = (this.trace?.tokenization.tokens ?? [])
@@ -5102,11 +5887,21 @@ export class AppUI {
           )
           .join('');
         this.bottomTimelineEl.innerHTML = `
+          ${agentBarHtml}
           ${promptItems ? `<div class="token-strip">${promptItems}</div>` : ''}
           <div style="font-size:12px;color:#38bdf8;font-family:var(--font-mono);padding:4px 0;">
-            ⚡ Обработка контекста в GPU (48 слоёв · 128 экспертов) — расчёт первого токена...
+            ⚡ ${this.escapeHtml(this.formatLiveGenTimerText())}
           </div>
         `;
+        this.bindAgentTimelineEvents();
+      } else if (agentBarHtml) {
+        this.bottomTimelineEl.innerHTML = `
+          ${agentBarHtml}
+          <div style="font-size:11px;color:var(--text-dim);font-family:var(--font-mono);padding-top:3px;">
+            Кликните по любому шагу агента выше или по 3D-капсуле Кодера / Ревьюера / Инструмента для инспекции.
+          </div>
+        `;
+        this.bindAgentTimelineEvents();
       } else {
         this.bottomTimelineEl.innerHTML = `<div style="font-size:12px;color:var(--text-dim);font-family:var(--font-mono);">Введите первый вопрос в 3D-поле PROMPT &gt; — слова сразу превратятся в токены, а диалог начнёт формировать 3D-память KV-Cache.</div>`;
       }
@@ -5194,6 +5989,7 @@ export class AppUI {
     const slowDesc = this.slowMotion ? getSlowMoSubDescription(stage, this.subPhase) : '';
 
     this.bottomTimelineEl.innerHTML = `
+      ${agentBarHtml}
       <div class="token-strip">
         ${promptItems}
         <span style="color:var(--warm-amber);font-family:var(--font-mono);">→</span>
@@ -5247,6 +6043,7 @@ export class AppUI {
       ${xrayHtml}
     `;
 
+    this.bindAgentTimelineEvents();
     this.bottomTimelineEl.querySelectorAll<HTMLElement>('[data-gstep]').forEach((el) => {
       el.addEventListener('click', () => {
         this.followLiveStream = false;

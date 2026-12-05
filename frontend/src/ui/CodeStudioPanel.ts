@@ -66,6 +66,8 @@ export type AutoFixStatusKind = 'testing' | 'fixing' | 'passed' | 'failed';
 export interface CodeStudioCallbacks {
   onRequestFixWithLLM: (code: string, filename: string, runtime: SandboxRuntime, errorLog: string) => void;
   onActiveFileChanged?: (filename: string, runtime: SandboxRuntime) => void;
+  onToggleMultiAgent?: (enabled: boolean) => void;
+  onToggle3DSplit?: (enabled: boolean) => void;
 }
 
 interface ConsoleEntry {
@@ -117,6 +119,8 @@ export class CodeStudioPanel {
   private pendingProbeResolve: ((probe: PreviewProbeTelemetry | null) => void) | null = null;
   private lastPreviewTelemetry: PreviewProbeTelemetry | null = null;
   private autoFixEnabled = true;
+  private multiAgentEnabled = true;
+  private split3DEnabled = false;
   private autoFixStatus: { kind: AutoFixStatusKind; text: string } | null = null;
   private undoStack: Array<{ path: string; prevCode: string; label: string }> = [];
   private patchBannerText = '';
@@ -142,6 +146,20 @@ export class CodeStudioPanel {
 
   public isAutoFixEnabled(): boolean {
     return this.autoFixEnabled;
+  }
+
+  public isMultiAgentEnabled(): boolean {
+    return this.multiAgentEnabled;
+  }
+
+  public isSplit3DEnabled(): boolean {
+    return this.split3DEnabled;
+  }
+
+  public setAgentControls(multiAgent: boolean, split3D: boolean): void {
+    this.multiAgentEnabled = multiAgent;
+    this.split3DEnabled = split3D;
+    if (this.sessionId) this.render();
   }
 
   public getRuntime(): SandboxRuntime {
@@ -1574,11 +1592,25 @@ export class CodeStudioPanel {
           <div class="cs-actions">
             ${statusBadge}
             <button
+              class="cs-btn ${this.multiAgentEnabled ? 'team-on' : 'autofix-off'}"
+              id="cs-btn-team"
+              title="Мульти-агентный режим: после Кодера подключается агент-Ревьюер со своим изолированным KV-Cache и Vision-проверкой превью"
+            >
+              ${this.multiAgentEnabled ? '● Кодер+Ревьюер' : '○ Соло: Кодер'}
+            </button>
+            <button
+              class="cs-btn ${this.split3DEnabled ? 'split3d-on' : ''}"
+              id="cs-btn-3d-split"
+              title="Открыть живое 3D-окно орбиты агентов и башни слоёв прямо над редактором"
+            >
+              ${this.split3DEnabled ? '◈ 3D-Агент: ВКЛ' : '◈ 3D-Агент'}
+            </button>
+            <button
               class="cs-btn ${this.autoFixEnabled ? 'autofix-on' : 'autofix-off'}"
               id="cs-btn-autofix"
               title="Автоматически запускать тесты после ответа модели и отдавать ошибки модели на самоисправление (до 3 попыток)"
             >
-              ${this.autoFixEnabled ? '● Авто-тест/фикс' : '○ Авто-тест: ВЫКЛ'}
+              ${this.autoFixEnabled ? '● Авто-тест' : '○ Авто-тест'}
             </button>
             <button class="cs-btn fix" id="cs-btn-fix" style="${hasErr ? '' : 'display:none;'}" title="Отправить код и ошибку активной модели для исправления">
               ✦ Исправить в LLM
@@ -1694,6 +1726,16 @@ export class CodeStudioPanel {
       });
     });
 
+    document.getElementById('cs-btn-team')?.addEventListener('click', () => {
+      this.multiAgentEnabled = !this.multiAgentEnabled;
+      this.callbacks.onToggleMultiAgent?.(this.multiAgentEnabled);
+      this.render();
+    });
+    document.getElementById('cs-btn-3d-split')?.addEventListener('click', () => {
+      this.split3DEnabled = !this.split3DEnabled;
+      this.callbacks.onToggle3DSplit?.(this.split3DEnabled);
+      this.render();
+    });
     document.getElementById('cs-btn-autofix')?.addEventListener('click', () => {
       this.autoFixEnabled = !this.autoFixEnabled;
       this.render();

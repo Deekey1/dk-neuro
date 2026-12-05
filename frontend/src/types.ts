@@ -536,6 +536,7 @@ export interface SceneVisibilityConfig {
   rag: boolean;
   attribution: boolean;
   loopCore: boolean;
+  agents: boolean;
 }
 
 export interface HardwareInfo {
@@ -737,6 +738,8 @@ export interface InspectedElement {
     | 'vision'
     | 'attribution'
     | 'loop_core'
+    | 'agent_capsule'
+    | 'agent_tool'
     | 'param_temperature'
     | 'param_top_k'
     | 'param_top_p'
@@ -748,7 +751,69 @@ export interface InspectedElement {
   tokenPos?: number;
   candidateIdx?: number;
   memoryTurnIdx?: number;
+  agentRole?: AgentRole;
+  agentToolKind?: AgentToolNodeKind;
+  agentStepIdx?: number;
   label: string;
+}
+
+export type AgentRole = 'coder' | 'reviewer';
+
+export type AgentToolNodeKind = 'files' | 'editor' | 'sandbox' | 'vision';
+
+export type AgentLoopPhase =
+  | 'idle'
+  | 'plan'
+  | 'coding'
+  | 'tool_call'
+  | 'executing'
+  | 'observing'
+  | 'reviewing'
+  | 'revise'
+  | 'approved';
+
+export interface AgentCapsuleState {
+  role: AgentRole;
+  title: string;
+  status: string;
+  kvTokens: number;
+  kvMb: number;
+  turns: number;
+  toolCalls: number;
+  lastAction: string;
+  verdict?: 'APPROVE' | 'REVISE' | null;
+}
+
+export interface AgentTimelineStep {
+  id: number;
+  role: AgentRole;
+  phase: AgentLoopPhase;
+  tool?: AgentToolNodeKind | null;
+  title: string;
+  detail: string;
+  ok: boolean;
+  tokensUsed?: number;
+  durationMs?: number;
+  verdict?: 'APPROVE' | 'REVISE' | null;
+  handoffTo?: AgentRole | null;
+  screenshotUrl?: string | null;
+  timestamp: number;
+}
+
+export interface AgentSceneState {
+  visible: boolean;
+  multiAgent: boolean;
+  activeRole: AgentRole;
+  phase: AgentLoopPhase;
+  activeTool: AgentToolNodeKind | null;
+  toolDirection: 'out' | 'exec' | 'return' | 'idle';
+  toolStatusOk: boolean;
+  handoffFrom: AgentRole | null;
+  handoffTo: AgentRole | null;
+  handoffLabel: string;
+  handoffStamp: number;
+  visionPulseStamp: number;
+  agents: Record<AgentRole, AgentCapsuleState>;
 }
 
 export type SandboxRuntime = 'python' | 'web' | 'node' | 'rust';

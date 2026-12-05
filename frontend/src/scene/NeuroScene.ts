@@ -9,6 +9,7 @@ import {
   CSS3DObject,
 } from 'three/examples/jsm/renderers/CSS3DRenderer.js';
 import type {
+  AgentSceneState,
   FaultMode,
   InspectedElement,
   LoopCoreTrace,
@@ -26,6 +27,7 @@ import { PersistentParticlePool, type BezierStreamSpec } from './ParticlePool';
 import { PersistentFlowLines, type FlowLineSpec } from './PersistentFlowLines';
 import { PersistentTokenRunway, type TokenVisualTarget } from './TokenRunway';
 import { VisionStage3D } from './VisionStage3D';
+import { AgentOrbit3D } from './AgentOrbit3D';
 
 export type ScenePhase = 'idle' | 'tokenizing' | 'prefill' | 'active';
 
@@ -352,6 +354,8 @@ export class NeuroScene {
   private particlePool!: PersistentParticlePool;
   private tokenRunway!: PersistentTokenRunway;
   private visionStage!: VisionStage3D;
+  private agentOrbit!: AgentOrbit3D;
+  private lastAgentStreamSig = '';
   private attnFlowGroup = new THREE.Group();
   private moeFlowGroup = new THREE.Group();
   private dynamicFlowGroup = new THREE.Group();
@@ -435,6 +439,7 @@ export class NeuroScene {
     rag: true,
     attribution: true,
     loopCore: true,
+    agents: true,
   };
 
   // Persistent per-layer nodes
@@ -598,6 +603,13 @@ export class NeuroScene {
     });
 
     this.visionStage = new VisionStage3D(this.scene, {
+      onRegisterClickable: (obj, el, pos, boxSize) => this.registerClickable(obj, el, pos, boxSize),
+      onUnregisterClickable: (obj) => {
+        this.clickableMap.delete(obj);
+      },
+    });
+
+    this.agentOrbit = new AgentOrbit3D(this.scene, {
       onRegisterClickable: (obj, el, pos, boxSize) => this.registerClickable(obj, el, pos, boxSize),
       onUnregisterClickable: (obj) => {
         this.clickableMap.delete(obj);
@@ -897,11 +909,31 @@ export class NeuroScene {
     this.syncPoolWithBridgeStreams();
   }
 
+  public setAgentState(state: AgentSceneState, autoFrame = false): void {
+    this.agentOrbit.setState(state);
+    if (state.visible && !this.towerBuilt) {
+      this.ensureExpandedForTraining();
+    }
+    if (state.visible && (autoFrame || (!this.userHasMovedCamera && this.phase !== 'idle'))) {
+      this.desiredTarget.set(0.1, 6.2, 1.3);
+      this.desiredCamPos.set(0.2, 9.6, 33.8);
+      this.isAnimatingTarget = true;
+      this.isAnimatingCamera = true;
+    }
+    this.lastAgentStreamSig = '';
+    this.syncPoolWithBridgeStreams();
+  }
+
+  public getAgentState(): AgentSceneState {
+    return this.agentOrbit.getState();
+  }
+
   private syncPoolWithBridgeStreams(): void {
     const visStreams = this.visionStage ? this.visionStage.getParticleStreams() : [];
+    const agentStreams = this.agentOrbit ? this.agentOrbit.getParticleStreams() : [];
     const combined = this.isCollapsed
       ? [...this.activeStreamsCache, ...this.buildBridgeStreams()]
-      : [...this.activeStreamsCache, ...visStreams];
+      : [...this.activeStreamsCache, ...visStreams, ...agentStreams];
     this.particlePool.setStreams(combined, this.activeParticleMode);
   }
 
@@ -984,6 +1016,7 @@ export class NeuroScene {
     this.attributionGroup.visible = v.attribution;
     this.loopCoreGroup.visible = v.loopCore;
     this.loopFlowGroup.visible = v.loopCore;
+    this.agentOrbit?.setLabelsVisible(v.labels);
 
     if (this.prompt3DObj && this.promptPlateMesh) {
       this.prompt3DObj.visible = v.promptAnswer;
@@ -4864,8 +4897,22 @@ export class NeuroScene {
     updateFlowGroup(this.summitFlowLines, this.summitFlowGroup, this.vis.summit, summitFade);
     updateFlowGroup(this.loopFlowLines, this.loopFlowGroup, this.vis.loopCore, towerActiveFade);
 
-    // 8c. Update 3D Vision Encoder & Multimodal Projector stage
+    // 8c. Update 3D Vision Encoder & Multimodal Projector stage + 3D Multi-Agent Orbit
     this.visionStage.update(dt, t, this.phase, this.layerY, this.lastActiveTokenPos, collapseDetailFade);
+    this.agentOrbit.update(
+      dt,
+      t,
+      this.lmHeadPos,
+      this.lastActiveTokenPos,
+      this.vis.agents,
+      collapseDetailFade,
+    );
+    const agStreams = this.agentOrbit.getParticleStreams();
+    const agSig = `${agStreams.length}:${this.agentOrbit.getState().activeRole}:${this.agentOrbit.getState().phase}:${this.agentOrbit.getState().activeTool || ''}:${this.agentOrbit.getState().handoffStamp}`;
+    if (agSig !== this.lastAgentStreamSig) {
+      this.lastAgentStreamSig = agSig;
+      this.syncPoolWithBridgeStreams();
+    }
 
     // 9. Ambient dust softly breathes in as scene awakens
     if (this.dustMaterial) {
