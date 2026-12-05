@@ -26,6 +26,19 @@ export interface PatchApplyResult {
   firstChangedLine: number;
 }
 
+export interface SandboxRunSummary {
+  ok: boolean;
+  exitCode: number;
+  errorSummary: string;
+  stdout: string;
+  artifactsCount: number;
+  durationMs: number;
+  runtime: SandboxRuntime;
+  aborted?: boolean;
+}
+
+export type AutoFixStatusKind = 'testing' | 'fixing' | 'passed' | 'failed';
+
 export interface CodeStudioCallbacks {
   onRequestFixWithLLM: (code: string, filename: string, runtime: SandboxRuntime, errorLog: string) => void;
   onActiveFileChanged?: (filename: string, runtime: SandboxRuntime) => void;
@@ -69,7 +82,15 @@ export class CodeStudioPanel {
   private consoleEntries: ConsoleEntry[] = [];
   private artifacts: SandboxArtifact[] = [];
   private iframeHtmlDoc: string | null = null;
+  private artifactHtmlDoc: string | null = null;
+  private artifactHtmlPath = '';
   private iframeMsgBound = false;
+  private iframeRunSeq = 0;
+  private activeIframeRunToken = 0;
+  private iframeCapturedErrors: string[] = [];
+  private iframeWaitTimer: number | null = null;
+  private autoFixEnabled = true;
+  private autoFixStatus: { kind: AutoFixStatusKind; text: string } | null = null;
   private undoStack: Array<{ path: string; prevCode: string; label: string }> = [];
   private patchBannerText = '';
   private patchFlashTimer: number | null = null;
@@ -84,6 +105,25 @@ export class CodeStudioPanel {
     return this.sessionId !== null;
   }
 
+  public isCurrentlyRunning(): boolean {
+    return this.isRunning;
+  }
+
+  public isAutoFixEnabled(): boolean {
+    return this.autoFixEnabled;
+  }
+
+  public getRuntime(): SandboxRuntime {
+    return this.runtime;
+  }
+
+  public setAutoFixStatus(kind: AutoFixStatusKind | null, text = ''): void {
+    this.autoFixStatus = kind && text ? { kind, text } : null;
+    if (this.sessionId) {
+      this.render();
+    }
+  }
+
   public getActiveContext(): { filename: string; runtime: SandboxRuntime; code: string } | null {
     if (!this.activePath) return null;
     return {
@@ -93,7 +133,7 @@ export class CodeStudioPanel {
     };
   }
 
-  public async ensureInitialized(template: SandboxRuntime = 'python'): Promise<void> {
+  public async ensureInitialized(template: SandboxRuntime = 'python', autoPreview = true): Promise<void> {
     if (this.sessionId) {
       this.render();
       return;
@@ -118,13 +158,14 @@ export class CodeStudioPanel {
           text: `Песочница готова (сессия ${res.session_id} · ${
             res.capabilities.seatbelt ? 'macOS Seatbelt ON · без сети' : 'локальный процесс'
           }${res.capabilities.threejs_local ? ' · Three.js offline' : ''}${
-            res.capabilities.rust ? ' · Rust OK' : ''
+            res.capabilities.rust ? ' · Rust OK (SVG/HTML/PPM + #[test])' : ''
           })`,
         },
       ];
+      this.callbacks.onActiveFileChanged?.(this.activePath, this.runtime);
       this.render();
-      if (this.runtime === 'web') {
-        this.runActiveCode();
+      if (autoPreview && (this.runtime === 'web' || (this.runtime === 'rust' && this.capabilities.rust))) {
+        void this.runActiveCode();
       }
     } catch (err) {
       this.consoleEntries.push({ kind: 'stderr', text: `Ошибка запуска песочницы: ${String(err)}\n` });
@@ -136,11 +177,12 @@ export class CodeStudioPanel {
     code: string,
     langHint: string,
     autoRun = true,
+    preferredRuntime?: SandboxRuntime,
   ): Promise<void> {
-    const rt = this.runtimeFromLang(langHint, code);
+    const rt = this.runtimeFromLang(langHint, code, preferredRuntime ?? this.runtime);
     const fname = this.defaultFileForRuntime(rt, langHint);
     if (!this.sessionId) {
-      await this.ensureInitialized(rt);
+      await this.ensureInitialized(rt, false);
     }
     if (!this.sessionId) return;
 
@@ -156,6 +198,7 @@ export class CodeStudioPanel {
     await saveSandboxFile(this.sessionId, fname, code);
     const listed = await listSandboxFiles(this.sessionId);
     this.files = listed.files;
+    this.callbacks.onActiveFileChanged?.(this.activePath, this.runtime);
     this.render();
     if (autoRun) {
       await this.runActiveCode();
@@ -178,6 +221,7 @@ export class CodeStudioPanel {
     await saveSandboxFile(this.sessionId, rec.path, rec.prevCode);
     const listed = await listSandboxFiles(this.sessionId);
     this.files = listed.files;
+    this.callbacks.onActiveFileChanged?.(this.activePath, this.runtime);
     this.render();
     await this.runActiveCode();
   }
@@ -314,22 +358,22 @@ export class CodeStudioPanel {
     }, 1400);
   }
 
-  private runtimeFromLang(lang: string, code: string): SandboxRuntime {
+  private runtimeFromLang(lang: string, code: string, fallback: SandboxRuntime = 'python'): SandboxRuntime {
     const l = lang.trim().toLowerCase();
     if (l === 'rust' || l === 'rs') return 'rust';
     if (l === 'html' || l === 'htm' || l === 'svg' || l === 'three' || l === 'threejs') return 'web';
-    if (l === 'js' || l === 'javascript' || l === 'ts' || l === 'node') {
+    if (l === 'js' || l === 'javascript' || l === 'ts' || l === 'node' || l === 'mjs') {
       if (code.includes("from 'three'") || code.includes('from "three"') || code.includes('document.')) {
         return 'web';
       }
       return 'node';
     }
-    if (l === 'python' || l === 'py') return 'python';
+    if (l === 'python' || l === 'py' || l === 'python3') return 'python';
     if (code.trimStart().startsWith('<!doctype') || code.trimStart().startsWith('<html') || code.includes('THREE.')) {
       return 'web';
     }
-    if (code.includes('fn main()')) return 'rust';
-    return 'python';
+    if (code.includes('fn main()') || code.includes('use std::')) return 'rust';
+    return fallback;
   }
 
   private defaultFileForRuntime(rt: SandboxRuntime, langHint = ''): string {
@@ -354,19 +398,23 @@ export class CodeStudioPanel {
     window.addEventListener('message', (ev: MessageEvent) => {
       const d = ev.data;
       if (!d || d.__dkSandbox !== true) return;
+      if (typeof d.runToken === 'number' && d.runToken !== this.activeIframeRunToken) {
+        return;
+      }
       if (d.level === 'error') {
         const msg = `${d.text}\n`;
+        this.iframeCapturedErrors.push(String(d.text));
         this.consoleEntries.push({ kind: 'stderr', text: msg });
         this.lastErrorLog += msg;
         this.lastExitCode = 1;
-      } else {
+      } else if (d.level === 'log') {
         this.consoleEntries.push({ kind: 'stdout', text: `${d.text}\n` });
       }
       this.renderConsoleOnly();
     });
   }
 
-  private buildSandboxedHtml(rawCode: string): string {
+  private buildSandboxedHtml(rawCode: string, runToken: number): string {
     let html = rawCode;
     // Wrap standalone JS Three.js snippets or SVG automatically into runnable HTML
     const trimmed = rawCode.trim();
@@ -389,17 +437,18 @@ export class CodeStudioPanel {
 </script>
 <script>
 (function(){
+  const TK = ${runToken};
   const post = (level, args) => {
     try {
       const txt = args.map(a => typeof a === 'object' ? JSON.stringify(a) : String(a)).join(' ');
-      window.parent.postMessage({ __dkSandbox: true, level, text: txt }, '*');
+      window.parent.postMessage({ __dkSandbox: true, runToken: TK, level, text: txt }, '*');
     } catch (_) {}
   };
   const origLog = console.log, origWarn = console.warn, origErr = console.error;
   console.log = (...a) => { origLog.apply(console, a); post('log', a); };
   console.warn = (...a) => { origWarn.apply(console, a); post('log', ['[warn]', ...a]); };
   console.error = (...a) => { origErr.apply(console, a); post('error', a); };
-  window.addEventListener('error', (e) => post('error', [e.message + (e.lineno ? ' (line ' + e.lineno + ')' : '')]));
+  window.addEventListener('error', (e) => post('error', [(e.message || 'Script error') + (e.lineno ? ' (line ' + e.lineno + ')' : '')]));
   window.addEventListener('unhandledrejection', (e) => post('error', ['UnhandledPromise:', e.reason]));
 })();
 </script>`;
@@ -415,10 +464,14 @@ export class CodeStudioPanel {
     this.sessionId = null;
     this.artifacts = [];
     this.iframeHtmlDoc = null;
+    this.artifactHtmlDoc = null;
+    this.artifactHtmlPath = '';
     this.lastExitCode = null;
     this.lastDurationMs = null;
     this.lastErrorLog = '';
-    await this.ensureInitialized(template);
+    this.patchBannerText = '';
+    this.autoFixStatus = null;
+    await this.ensureInitialized(template, true);
   }
 
   public async saveCurrentFile(): Promise<void> {
@@ -432,26 +485,64 @@ export class CodeStudioPanel {
     }
   }
 
-  public async runActiveCode(): Promise<void> {
+  public async runActiveCode(): Promise<SandboxRunSummary> {
     if (!this.sessionId) {
-      await this.ensureInitialized(this.runtime);
+      await this.ensureInitialized(this.runtime, false);
     }
-    if (!this.sessionId) return;
+    if (!this.sessionId) {
+      return {
+        ok: false,
+        exitCode: 1,
+        errorSummary: 'Песочница не инициализирована',
+        stdout: '',
+        artifactsCount: 0,
+        durationMs: 0,
+        runtime: this.runtime,
+      };
+    }
 
     await this.saveCurrentFile();
     this.lastExitCode = null;
     this.lastDurationMs = null;
     this.lastErrorLog = '';
     this.artifacts = [];
+    this.artifactHtmlDoc = null;
+    this.artifactHtmlPath = '';
 
-    // Client-side sandboxed iframe execution for HTML / JS / Three.js / SVG
+    // Client-side sandboxed iframe execution for HTML / JS / Three.js / SVG with JS error capture
     if (this.runtime === 'web') {
-      this.consoleEntries = [{ kind: 'sys', text: `▶ Live Preview (${this.activePath} · Three.js offline + iframe sandbox)\n` }];
-      this.iframeHtmlDoc = this.buildSandboxedHtml(this.editorContent);
+      const t0 = performance.now();
+      const token = ++this.iframeRunSeq;
+      this.activeIframeRunToken = token;
+      this.iframeCapturedErrors = [];
+      this.consoleEntries = [{ kind: 'sys', text: `▶ Live Preview (${this.activePath} · Three.js offline + автопроверка ошибок)\n` }];
+      this.iframeHtmlDoc = this.buildSandboxedHtml(this.editorContent, token);
       this.lastExitCode = 0;
       this.lastDurationMs = 1;
       this.render();
-      return;
+
+      await new Promise<void>((resolve) => {
+        if (this.iframeWaitTimer !== null) window.clearTimeout(this.iframeWaitTimer);
+        this.iframeWaitTimer = window.setTimeout(() => {
+          this.iframeWaitTimer = null;
+          resolve();
+        }, 900);
+      });
+
+      const dur = Math.max(1, Math.round(performance.now() - t0));
+      const hasErr = this.iframeCapturedErrors.length > 0;
+      this.lastExitCode = hasErr ? 1 : 0;
+      this.lastDurationMs = dur;
+      this.renderConsoleOnly();
+      return {
+        ok: !hasErr,
+        exitCode: hasErr ? 1 : 0,
+        errorSummary: this.iframeCapturedErrors.join('\n'),
+        stdout: '',
+        artifactsCount: 1,
+        durationMs: dur,
+        runtime: 'web',
+      };
     }
 
     if (this.isRunning) {
@@ -465,55 +556,138 @@ export class CodeStudioPanel {
 
     const ctrl = new AbortController();
     this.runAbortCtrl = ctrl;
+    let accStdout = '';
+    let accStderr = '';
+    let exitCode = 0;
+    let durationMs = 0;
+    let aborted = false;
 
     try {
       await streamSandboxRun(
         this.sessionId,
-        { runtime: this.runtime, entry: this.activePath, timeout_sec: this.runtime === 'rust' ? 25 : 15 },
+        { runtime: this.runtime, entry: this.activePath, timeout_sec: this.runtime === 'rust' ? 30 : 15 },
         (evt) => {
           if (evt.type === 'stdout' && evt.text) {
+            accStdout += evt.text;
             this.consoleEntries.push({ kind: 'stdout', text: evt.text });
             this.renderConsoleOnly();
           } else if (evt.type === 'stderr' && evt.text) {
+            accStderr += evt.text;
             this.consoleEntries.push({ kind: 'stderr', text: evt.text });
             this.lastErrorLog += evt.text;
             this.renderConsoleOnly();
           } else if (evt.type === 'error' && evt.message) {
-            this.consoleEntries.push({ kind: 'stderr', text: `${evt.message}\n` });
-            this.lastErrorLog += `${evt.message}\n`;
+            const msg = `${evt.message}\n`;
+            accStderr += msg;
+            this.consoleEntries.push({ kind: 'stderr', text: msg });
+            this.lastErrorLog += msg;
             this.lastExitCode = 1;
+            exitCode = 1;
             this.renderConsoleOnly();
           } else if (evt.type === 'done') {
-            this.lastExitCode = evt.exit_code ?? 0;
-            this.lastDurationMs = evt.duration_ms ?? 0;
+            exitCode = evt.exit_code ?? 0;
+            durationMs = evt.duration_ms ?? 0;
+            this.lastExitCode = exitCode;
+            this.lastDurationMs = durationMs;
             this.artifacts = evt.artifacts || [];
             this.consoleEntries.push({
               kind: 'sys',
-              text: `\n✓ Завершено: код ${this.lastExitCode} · ${this.lastDurationMs} мс${
-                this.artifacts.length > 0 ? ` · артефактов: ${this.artifacts.length}` : ''
+              text: `\n${exitCode === 0 ? '✓' : '✕'} Завершено: код ${exitCode} · ${durationMs} мс${
+                this.artifacts.length > 0 ? ` · превью/артефактов: ${this.artifacts.length}` : ''
               }\n`,
             });
           }
         },
         ctrl.signal,
       );
+
+      // If Rust / Python / Node generated an interactive HTML preview (e.g. preview.html), load it into sandboxed iframe with Three.js + error bridge
+      const htmlArt = this.artifacts.find((a) => a.kind === 'html');
+      if (htmlArt && !ctrl.signal.aborted) {
+        try {
+          const resp = await fetch(htmlArt.url);
+          if (resp.ok) {
+            const rawHtml = await resp.text();
+            const token = ++this.iframeRunSeq;
+            this.activeIframeRunToken = token;
+            this.iframeCapturedErrors = [];
+            this.artifactHtmlDoc = this.buildSandboxedHtml(rawHtml, token);
+            this.artifactHtmlPath = htmlArt.path;
+          }
+        } catch {
+          // fallback to standard artifact card
+        }
+      }
+
       const listed = await listSandboxFiles(this.sessionId);
       this.files = listed.files;
     } catch (err) {
-      if (!ctrl.signal.aborted) {
+      if (ctrl.signal.aborted) {
+        aborted = true;
+      } else {
         const msg = `Ошибка выполнения: ${String(err)}\n`;
+        accStderr += msg;
         this.consoleEntries.push({ kind: 'stderr', text: msg });
         this.lastErrorLog += msg;
         this.lastExitCode = 1;
+        exitCode = 1;
       }
     } finally {
       this.isRunning = false;
       this.runAbortCtrl = null;
       this.render();
     }
+
+    // If Rust/Python/Node produced an interactive HTML preview, also verify its JS execution in the iframe
+    if (this.artifactHtmlDoc && !aborted && exitCode === 0) {
+      await new Promise<void>((resolve) => {
+        if (this.iframeWaitTimer !== null) window.clearTimeout(this.iframeWaitTimer);
+        this.iframeWaitTimer = window.setTimeout(() => {
+          this.iframeWaitTimer = null;
+          resolve();
+        }, 650);
+      });
+      if (this.iframeCapturedErrors.length > 0) {
+        exitCode = 1;
+        this.lastExitCode = 1;
+        accStderr += `\n[HTML Preview JS error]\n${this.iframeCapturedErrors.join('\n')}\n`;
+        this.renderConsoleOnly();
+      }
+    }
+
+    const errParts: string[] = [];
+    if (accStderr.trim()) errParts.push(accStderr.trim());
+    if (
+      exitCode !== 0 &&
+      accStdout.trim() &&
+      (!accStderr.trim() ||
+        accStdout.includes('FAILED') ||
+        accStdout.includes('panicked') ||
+        accStdout.includes('AssertionError') ||
+        accStdout.includes('error'))
+    ) {
+      errParts.push(`--- STDOUT ---\n${accStdout.trim().slice(-2200)}`);
+    }
+    const errorSummary =
+      errParts.join('\n\n').slice(-3500) || (exitCode !== 0 ? `Процесс завершился с кодом ${exitCode}` : '');
+
+    return {
+      ok: !aborted && exitCode === 0,
+      exitCode,
+      errorSummary,
+      stdout: accStdout.slice(-2500),
+      artifactsCount: this.artifacts.length,
+      durationMs,
+      runtime: this.runtime,
+      aborted,
+    };
   }
 
   public async stopRun(): Promise<void> {
+    if (this.iframeWaitTimer !== null) {
+      window.clearTimeout(this.iframeWaitTimer);
+      this.iframeWaitTimer = null;
+    }
     if (this.runAbortCtrl) {
       this.runAbortCtrl.abort();
       this.runAbortCtrl = null;
@@ -583,6 +757,12 @@ export class CodeStudioPanel {
       })
       .join('');
 
+    const rtUpper = this.runtime === 'rust' ? 'RUST' : this.runtime === 'node' ? 'NODE.JS' : 'PYTHON';
+    const singleVisualArt =
+      this.artifacts.length === 1 && (this.artifacts[0].kind === 'svg' || this.artifacts[0].kind === 'image')
+        ? this.artifacts[0]
+        : null;
+
     const previewPaneHtml =
       this.runtime === 'web'
         ? `
@@ -598,57 +778,85 @@ export class CodeStudioPanel {
             }
           </div>
         `
-        : this.artifacts.length > 0
+        : this.artifactHtmlDoc
           ? `
             <div class="cs-preview-head">
-              <span>АРТЕФАКТЫ И ГРАФИКИ (${this.artifacts.length})</span>
-              <span class="cs-preview-meta">автозахват matplotlib / файлов</span>
+              <span>${rtUpper} LIVE PREVIEW · ${this.esc(this.artifactHtmlPath)}</span>
+              <span class="cs-preview-meta">интерактивный вывод из ${this.esc(this.activePath)}</span>
             </div>
-            <div class="cs-artifacts-grid">
-              ${this.artifacts
-                .map((a) => {
-                  if (a.kind === 'image' || a.kind === 'svg') {
-                    return `
-                      <div class="cs-art-card">
-                        <div class="cs-art-name">${this.esc(a.path)}</div>
-                        <a href="${this.esc(a.url)}" target="_blank" rel="noopener">
-                          <img src="${this.esc(a.url)}" alt="${this.esc(a.path)}" class="cs-art-img" />
-                        </a>
-                      </div>
-                    `;
-                  }
-                  if (a.kind === 'html') {
-                    return `
-                      <div class="cs-art-card">
-                        <div class="cs-art-name">${this.esc(a.path)}</div>
-                        <iframe src="${this.esc(a.url)}" class="cs-art-iframe" sandbox="allow-scripts"></iframe>
-                      </div>
-                    `;
-                  }
-                  return `
-                    <div class="cs-art-card">
-                      <a href="${this.esc(a.url)}" target="_blank" rel="noopener" class="cs-art-link">${this.esc(a.path)} (${(a.size / 1024).toFixed(1)} КБ) ↗</a>
-                    </div>
-                  `;
-                })
-                .join('')}
+            <div class="cs-iframe-wrap">
+              <iframe id="cs-live-iframe" class="cs-live-iframe" sandbox="allow-scripts" referrerpolicy="no-referrer"></iframe>
             </div>
           `
-          : `
-            <div class="cs-preview-head">
-              <span>ПРЕВЬЮ И АРТЕФАКТЫ</span>
-              <span class="cs-preview-meta">${
-                this.runtime === 'python'
-                  ? 'plt.show() автоматически сохранит график сюда'
-                  : this.runtime === 'rust'
-                    ? 'rustc -O + изолированный запуск'
-                    : 'Node.js песочница'
-              }</span>
-            </div>
-            <div class="cs-preview-empty">
-              Здесь появятся графики <code>matplotlib</code>, изображения или HTML-вывод программы.
-            </div>
-          `;
+          : singleVisualArt
+            ? `
+              <div class="cs-preview-head">
+                <span>${rtUpper} PREVIEW · ${this.esc(singleVisualArt.path)}</span>
+                <a href="${this.esc(singleVisualArt.url)}" target="_blank" rel="noopener" class="cs-preview-meta" style="color:#7dd3fc;text-decoration:none;">Открыть ↗</a>
+              </div>
+              <div class="cs-hero-preview-wrap">
+                <a href="${this.esc(singleVisualArt.url)}" target="_blank" rel="noopener" class="cs-hero-link">
+                  <img src="${this.esc(singleVisualArt.url)}" alt="${this.esc(singleVisualArt.path)}" class="cs-hero-img" />
+                </a>
+              </div>
+            `
+            : this.artifacts.length > 0
+              ? `
+                <div class="cs-preview-head">
+                  <span>${rtUpper} ПРЕВЬЮ И АРТЕФАКТЫ (${this.artifacts.length})</span>
+                  <span class="cs-preview-meta">SVG / HTML / PNG / matplotlib</span>
+                </div>
+                <div class="cs-artifacts-grid">
+                  ${this.artifacts
+                    .map((a) => {
+                      if (a.kind === 'image' || a.kind === 'svg') {
+                        return `
+                          <div class="cs-art-card">
+                            <div class="cs-art-name">${this.esc(a.path)}</div>
+                            <a href="${this.esc(a.url)}" target="_blank" rel="noopener">
+                              <img src="${this.esc(a.url)}" alt="${this.esc(a.path)}" class="cs-art-img" />
+                            </a>
+                          </div>
+                        `;
+                      }
+                      if (a.kind === 'html') {
+                        return `
+                          <div class="cs-art-card">
+                            <div class="cs-art-name">${this.esc(a.path)}</div>
+                            <iframe src="${this.esc(a.url)}" class="cs-art-iframe" sandbox="allow-scripts"></iframe>
+                          </div>
+                        `;
+                      }
+                      return `
+                        <div class="cs-art-card">
+                          <a href="${this.esc(a.url)}" target="_blank" rel="noopener" class="cs-art-link">${this.esc(a.path)} (${(a.size / 1024).toFixed(1)} КБ) ↗</a>
+                        </div>
+                      `;
+                    })
+                    .join('')}
+                </div>
+              `
+              : `
+                <div class="cs-preview-head">
+                  <span>ПРЕВЬЮ И АРТЕФАКТЫ · ${rtUpper}</span>
+                  <span class="cs-preview-meta">${
+                    this.runtime === 'python'
+                      ? 'plt.show() автоматически сохранит график сюда'
+                      : this.runtime === 'rust'
+                        ? 'rustc -O · preview.svg / preview.html / preview.ppm + #[test]'
+                        : 'Node.js · preview.svg / preview.html'
+                  }</span>
+                </div>
+                <div class="cs-preview-empty">
+                  ${
+                    this.runtime === 'rust'
+                      ? 'Rust рисует прямо в это превью: сохраняйте графику в <code>preview.svg</code>, интерактивный Canvas/3D в <code>preview.html</code> или растр в <code>preview.ppm</code> (авто-PNG). Юнит-тесты <code>#[test]</code> прогоняются автоматически.'
+                      : this.runtime === 'node'
+                        ? 'Node.js может сохранять графику в <code>preview.svg</code> или <code>preview.html</code> — она сразу появится здесь.'
+                        : 'Здесь появятся графики <code>matplotlib</code> (<code>plt.show()</code>), изображения или HTML-вывод программы.'
+                  }
+                </div>
+              `;
 
     this.hostEl.innerHTML = `
       <div class="cs-shell">
@@ -673,6 +881,13 @@ export class CodeStudioPanel {
           </div>
           <div class="cs-actions">
             ${statusBadge}
+            <button
+              class="cs-btn ${this.autoFixEnabled ? 'autofix-on' : 'autofix-off'}"
+              id="cs-btn-autofix"
+              title="Автоматически запускать тесты после ответа модели и отдавать ошибки модели на самоисправление (до 3 попыток)"
+            >
+              ${this.autoFixEnabled ? '● Авто-тест/фикс' : '○ Авто-тест: ВЫКЛ'}
+            </button>
             <button class="cs-btn fix" id="cs-btn-fix" style="${hasErr ? '' : 'display:none;'}" title="Отправить код и ошибку активной модели для исправления">
               ✦ Исправить в LLM
             </button>
@@ -689,6 +904,25 @@ export class CodeStudioPanel {
             <button class="cs-btn" id="cs-btn-reset" title="Сбросить на шаблон текущего языка">Шаблон</button>
           </div>
         </div>
+        ${
+          this.autoFixStatus
+            ? `<div class="cs-test-banner ${this.autoFixStatus.kind}">
+                <span class="cs-test-banner-left">
+                  ${
+                    this.autoFixStatus.kind === 'testing' || this.autoFixStatus.kind === 'fixing'
+                      ? `<span class="gen-spinner sm"></span>`
+                      : ''
+                  }
+                  <span>${this.esc(this.autoFixStatus.text)}</span>
+                </span>
+                ${
+                  this.autoFixStatus.kind === 'passed' || this.autoFixStatus.kind === 'failed'
+                    ? `<button class="cs-mini-btn" id="cs-btn-dismiss-test">×</button>`
+                    : ''
+                }
+              </div>`
+            : ''
+        }
         ${
           this.patchBannerText
             ? `<div class="cs-patch-banner"><span>${this.esc(this.patchBannerText)}</span><button class="cs-mini-btn" id="cs-btn-dismiss-patch">×</button></div>`
@@ -728,11 +962,12 @@ export class CodeStudioPanel {
       </div>
     `;
 
-    // Populate sandboxed iframe srcdoc safely
-    if (this.runtime === 'web' && this.iframeHtmlDoc) {
+    // Populate sandboxed iframe srcdoc safely (both HTML/Three.js and Rust/Python/Node HTML preview artifacts)
+    const activeIframeDoc = this.runtime === 'web' ? this.iframeHtmlDoc : this.artifactHtmlDoc;
+    if (activeIframeDoc) {
       const ifr = document.getElementById('cs-live-iframe') as HTMLIFrameElement | null;
       if (ifr) {
-        ifr.srcdoc = this.iframeHtmlDoc;
+        ifr.srcdoc = activeIframeDoc;
       }
     }
 
@@ -748,12 +983,24 @@ export class CodeStudioPanel {
             this.activePath = matchFile.path;
             this.editorContent = matchFile.content || '';
             this.isDirty = false;
+            this.autoFixStatus = null;
+            this.patchBannerText = '';
+            this.callbacks.onActiveFileChanged?.(this.activePath, this.runtime);
             this.render();
           });
         } else {
           this.switchTemplate(nextRt);
         }
       });
+    });
+
+    document.getElementById('cs-btn-autofix')?.addEventListener('click', () => {
+      this.autoFixEnabled = !this.autoFixEnabled;
+      this.render();
+    });
+    document.getElementById('cs-btn-dismiss-test')?.addEventListener('click', () => {
+      this.autoFixStatus = null;
+      this.render();
     });
 
     document.getElementById('cs-btn-run')?.addEventListener('click', () => this.runActiveCode());
@@ -790,6 +1037,7 @@ export class CodeStudioPanel {
       this.editorContent = '';
       this.runtime = this.inferRuntime(name, this.runtime);
       this.isDirty = false;
+      this.callbacks.onActiveFileChanged?.(this.activePath, this.runtime);
       this.render();
     });
 

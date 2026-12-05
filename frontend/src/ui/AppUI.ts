@@ -245,6 +245,9 @@ export class AppUI {
   private codeStudioHostEl!: HTMLElement;
   private attachCodeContext = true;
   private autoApplyNextCodeReply = false;
+  private autoFixAttempt = 0;
+  private readonly maxAutoFixAttempts = 3;
+  private autoFixCancelled = false;
   private chatCodeBlocks: Array<{ code: string; lang: string }> = [];
   private chatPatchBlocks: Array<PatchHunk[]> = [];
 
@@ -262,6 +265,8 @@ export class AppUI {
     elapsedSec?: number;
     tokenCount?: number;
     tokPerSec?: number;
+    codeRuntime?: SandboxRuntime;
+    isAutoFix?: boolean;
   }> = [];
 
   constructor(root: HTMLElement) {
@@ -309,9 +314,14 @@ export class AppUI {
     this.codeStudio = new CodeStudioPanel(this.codeStudioHostEl, {
       onRequestFixWithLLM: (code, filename, runtime, errorLog) => {
         this.autoApplyNextCodeReply = true;
+        this.autoFixAttempt = 0;
+        this.autoFixCancelled = false;
         const fixPrompt =
-          `Исправь ошибку в файле \`${filename}\` (${runtime}). Верни ТОЛЬКО точечную правку в блоке \`\`\`patch\`\`\` формата <<<<<<< SEARCH / ======= / >>>>>>> REPLACE (не переписывай неизменённые строки).\n\nОшибка:\n${errorLog.slice(0, 1200)}\n\nТекущий код:\n\`\`\`${runtime === 'web' ? 'html' : runtime}\n${code.slice(0, 5000)}\n\`\`\``;
-        this.runPrompt(fixPrompt);
+          `Исправь ошибку в файле \`${filename}\` (язык: ${runtime}). Верни ТОЛЬКО точечную правку в блоке \`\`\`patch формата <<<<<<< SEARCH / ======= / >>>>>>> REPLACE (не переписывай неизменённые строки).\n\nОшибка:\n${errorLog.slice(0, 1800)}\n\nТекущий код:\n\`\`\`${runtime === 'web' ? 'html' : runtime}\n${code.slice(0, 7500)}\n\`\`\``;
+        const shortErr = errorLog.trim().split('\n').slice(0, 3).join('\n').slice(0, 220);
+        void this.runPrompt(fixPrompt, false, {
+          displayPrompt: `✦ Исправь ошибку в ${filename} (${runtime}):\n${shortErr}`,
+        });
       },
       onActiveFileChanged: () => {
         if (this.mode === 'code') this.renderLeftPanel();
@@ -812,11 +822,17 @@ export class AppUI {
   }
 
   private stopGeneration(): void {
+    this.autoFixCancelled = true;
+    this.autoFixAttempt = 0;
     this.stopGenTimer();
     if (this.genAbortCtrl) {
       this.genAbortCtrl.abort();
       this.genAbortCtrl = null;
     }
+    if (this.codeStudio?.isCurrentlyRunning()) {
+      void this.codeStudio.stopRun();
+    }
+    this.codeStudio?.setAutoFixStatus(null);
     this.isGenerating = false;
     this.followLiveStream = false;
     const lastTurn = this.chatHistory[this.chatHistory.length - 1];
@@ -829,11 +845,17 @@ export class AppUI {
   }
 
   private clearChatMemory(): void {
+    this.autoFixCancelled = true;
+    this.autoFixAttempt = 0;
     this.stopGenTimer();
     if (this.genAbortCtrl) {
       this.genAbortCtrl.abort();
       this.genAbortCtrl = null;
     }
+    if (this.codeStudio?.isCurrentlyRunning()) {
+      void this.codeStudio.stopRun();
+    }
+    this.codeStudio?.setAutoFixStatus(null);
     this.isGenerating = false;
     this.chatHistory = [];
     this.trace = null;
@@ -944,12 +966,214 @@ export class AppUI {
     await this.codeStudio.loadCodeFromChat(code, lang, autoRun);
   }
 
-  private async runPrompt(prompt: string, isRerun = false): Promise<void> {
+  private buildCodeSystemPrompt(
+    runtime: SandboxRuntime,
+    filename: string,
+    code: string,
+    includeCodeBody: boolean,
+  ): string {
+    const langMeta: Record<SandboxRuntime, { label: string; fence: string; rules: string }> = {
+      python: {
+        label: 'Python 3',
+        fence: 'python',
+        rules:
+          'Доступны numpy, matplotlib, Pillow (PIL). Графики выводи через `plt.show()` (автоматически сохраняются в PNG-превью). Также можно сохранять `preview.svg` или `preview.html`. Всегда добавляй краткие самопроверки `assert` в конце программы, чтобы песочница автоматически проверила корректность.',
+      },
+      web: {
+        label: 'HTML / CSS / JS / Three.js',
+        fence: 'html',
+        rules:
+          'Пиши полный самодостаточный HTML-документ (`<!doctype html>...`) в одном блоке ```html. Для 3D используй локальные ES modules: `import * as THREE from \'three\'; import { OrbitControls } from \'three/addons/controls/OrbitControls.js\';` (работает офлайн через importmap, НЕ используй внешние CDN). Ошибки JS и консоли автоматически перехватываются песочницей.',
+      },
+      node: {
+        label: 'Node.js (JavaScript)',
+        fence: 'js',
+        rules:
+          'Пиши чистый JavaScript под Node.js (только встроенные модули `node:*` / `fs` / `assert`). Для графического превью можешь записать `preview.svg` или `preview.html` через `fs.writeFileSync`. Добавляй самопроверки через `assert` (`node:assert`).',
+      },
+      rust: {
+        label: 'Rust (нативный rustc -O, только std)',
+        fence: 'rust',
+        rules:
+          'Используй ТОЛЬКО стандартную библиотеку `std::*` (внешние крейты недоступны, компиляция идёт через `rustc -O`). ПЕCОЧНИЦА ПОДДЕРЖИВАЕТ ВИЗУАЛЬНОЕ ПРЕВЬЮ ДЛЯ RUST: для векторной/анимированной графики пиши `std::fs::write("preview.svg", ...)`, для интерактивного 2D/3D Canvas/Three.js превью пиши `std::fs::write("preview.html", ...)`, для растрового рендера (raytracer, фрактал) — `preview.ppm` (формат P6, автоконвертация в PNG). Всегда включай `#[cfg(test)] mod tests { #[test] ... }` — песочница автоматически прогоняет `rustc --test`!',
+      },
+    };
+
+    const spec = langMeta[runtime] || langMeta.python;
+    const hasExistingCode = includeCodeBody && code.trim().length > 0;
+    const lines = [
+      'Ты — опытный инженер-программист в среде DK NEURO Coding Sandbox с автоматическим тестированием и самоисправлением.',
+      `АКТИВНЫЙ ЯЗЫК В ВЕРХНЕМ МЕНЮ ПЕСОЧНИЦЫ: ${spec.label} (активный файл: ${filename}).`,
+      `СТРОГОЕ ПРАВИЛО ЯЗЫКА: пиши и правь код СТРОГО на языке ${spec.label} (блок \`\`\`${spec.fence} или \`\`\`patch для ${filename}). ИГНОРИРУЙ код на других языках из более ранних сообщений, если пользователь переключил вкладку языка!`,
+      spec.rules,
+      'После твоего ответа песочница АВТОМАТИЧЕСКИ запустит код и юнит-тесты; если возникнет ошибка компиляции, рантайма, JS или assert/#[test], вывод ошибки вернётся тебе для исправления.',
+    ];
+
+    if (hasExistingCode) {
+      lines.push(
+        'ПРАВИЛО ПРАВОК КОДА: когда пользователь просит изменить, доработать, улучшить или исправить уже открытый файл — НЕ переписывай весь файл заново! Возвращай точечную правку в блоке ```patch формата:',
+        '```patch',
+        '<<<<<<< SEARCH',
+        'точные существующие строки из файла (3–8 строк контекста, буква в букву)',
+        '=======',
+        'новые изменённые строки',
+        '>>>>>>> REPLACE',
+        '```',
+        `Полный файл в \`\`\`${spec.fence} возвращай ТОЛЬКО если пользователь просит создать совершенно новую программу с нуля или переписать файл целиком.`,
+      );
+      lines.push(
+        `\nТекущий открытый файл в песочнице (${filename}, ${spec.label}):\n\`\`\`${spec.fence}\n${code.slice(0, 10000)}\n\`\`\``,
+      );
+    } else {
+      lines.push(`Верни чистый, полностью запускаемый код в одном блоке \`\`\`${spec.fence}.`);
+    }
+
+    return lines.join('\n');
+  }
+
+  private async handleCodeReplyAndAutoTest(
+    answer: string,
+    targetRuntime: SandboxRuntime,
+    wasAutoFix: boolean,
+  ): Promise<void> {
+    if (this.autoFixCancelled) return;
+    const hunks = this.extractPatchHunks(answer);
+    const blk = this.extractFirstCodeBlock(answer);
+    const autoFixOn = this.codeStudio.isAutoFixEnabled();
+
+    if (hunks.length > 0) {
+      const pRes = await this.codeStudio.applySearchReplacePatches(hunks, false);
+      if (pRes.applied === 0 && pRes.failed > 0) {
+        if (blk) {
+          await this.codeStudio.loadCodeFromChat(blk.code, blk.lang, false, targetRuntime);
+        } else if (autoFixOn && this.autoFixAttempt < this.maxAutoFixAttempts && !this.autoFixCancelled) {
+          this.autoFixAttempt += 1;
+          const attempt = this.autoFixAttempt;
+          const ctx = this.codeStudio.getActiveContext();
+          const fname = ctx?.filename || 'file';
+          const rt = ctx?.runtime || targetRuntime;
+          this.codeStudio.setAutoFixStatus(
+            'fixing',
+            `⟳ Авто-фикс (${attempt}/${this.maxAutoFixAttempts}): патч не совпал, уточняю правку...`,
+          );
+          const apiPrompt = [
+            `Твой патч SEARCH/REPLACE для файла \`${fname}\` (${rt}) не совпал с текущим текстом файла.`,
+            `Сверься с актуальным содержимым файла \`${fname}\` в системном контексте и верни корректный \`\`\`patch с точными существующими строками (или полный исправленный файл в блоке \`\`\`${rt === 'web' ? 'html' : rt}).`,
+          ].join('\n');
+          await this.runPrompt(apiPrompt, false, {
+            isAutoFix: true,
+            displayPrompt: `🛠 Авто-фикс (${attempt}/${this.maxAutoFixAttempts} · ${fname}): блок SEARCH не совпал с файлом, повторяю правку...`,
+          });
+          return;
+        } else {
+          this.codeStudio.setAutoFixStatus('failed', '✕ Не удалось применить патч SEARCH/REPLACE');
+          return;
+        }
+      }
+    } else if (blk) {
+      await this.codeStudio.loadCodeFromChat(blk.code, blk.lang, false, targetRuntime);
+    } else {
+      // Conversational answer with no code/patch (e.g. explanation question) — do not re-run
+      if (wasAutoFix) {
+        this.codeStudio.setAutoFixStatus('failed', '✕ Модель не вернула код/патч для исправления');
+      }
+      return;
+    }
+
+    if (this.autoFixCancelled) return;
+    const ctxNow = this.codeStudio.getActiveContext();
+    const fname = ctxNow?.filename || 'code';
+    const rt = ctxNow?.runtime || targetRuntime;
+
+    this.codeStudio.setAutoFixStatus(
+      'testing',
+      `⟳ Авто-тест ${fname} (${rt === 'rust' ? 'rustc -O + #[test]' : rt})...`,
+    );
+    const runRes = await this.codeStudio.runActiveCode();
+    if (runRes.aborted || this.autoFixCancelled) {
+      this.codeStudio.setAutoFixStatus(null);
+      return;
+    }
+
+    if (runRes.ok) {
+      const tries = this.autoFixAttempt;
+      this.autoFixAttempt = 0;
+      const prevNote = runRes.artifactsCount > 0 ? ` · превью: ${runRes.artifactsCount}` : '';
+      const passMsg =
+        tries > 0
+          ? `✓ Ошибка исправлена и авто-тест пройден (${tries}/${this.maxAutoFixAttempts}) · ${runRes.durationMs} мс${prevNote}`
+          : `✓ Авто-тест пройден · ${runRes.durationMs} мс${prevNote}`;
+      this.codeStudio.setAutoFixStatus('passed', passMsg);
+      return;
+    }
+
+    if (!autoFixOn) {
+      this.codeStudio.setAutoFixStatus(
+        'failed',
+        `✕ Тест завершился с ошибкой (код ${runRes.exitCode}) · авто-фикс выключен`,
+      );
+      return;
+    }
+
+    if (this.autoFixAttempt >= this.maxAutoFixAttempts) {
+      this.codeStudio.setAutoFixStatus(
+        'failed',
+        `✕ Ошибка сохраняется после ${this.maxAutoFixAttempts} попыток авто-фикса (код ${runRes.exitCode})`,
+      );
+      return;
+    }
+
+    this.autoFixAttempt += 1;
+    const attempt = this.autoFixAttempt;
+    const errClean = runRes.errorSummary.trim().slice(0, 2400) || `Код возврата: ${runRes.exitCode}`;
+    this.codeStudio.setAutoFixStatus(
+      'fixing',
+      `⟳ Авто-фикс (${attempt}/${this.maxAutoFixAttempts}): найдена ошибка, модель исправляет ${fname}...`,
+    );
+
+    const apiPrompt = [
+      `Автоматический запуск и тестирование файла \`${fname}\` (язык: ${rt}) завершились с ошибкой (код ${runRes.exitCode}, попытка авто-исправления ${attempt}/${this.maxAutoFixAttempts}).`,
+      `Проанализируй диагностику ниже, найди причину и исправь её.`,
+      `Верни ТОЛЬКО точечную правку в блоке \`\`\`patch формата <<<<<<< SEARCH / ======= / >>>>>>> REPLACE с точными строками из текущего файла (или полный исправленный файл в \`\`\`${rt === 'web' ? 'html' : rt}, если нужно перестроить структуру).`,
+      '',
+      'Вывод компилятора / тестов / ошибки:',
+      '```',
+      errClean,
+      '```',
+    ].join('\n');
+
+    const shortErr = errClean
+      .split('\n')
+      .map((l) => l.trimEnd())
+      .filter(Boolean)
+      .slice(0, 4)
+      .join('\n')
+      .slice(0, 260);
+
+    await this.runPrompt(apiPrompt, false, {
+      isAutoFix: true,
+      displayPrompt: `🛠 Авто-тест → Авто-фикс (${attempt}/${this.maxAutoFixAttempts} · ${fname}, код ${runRes.exitCode}):\n${shortErr}`,
+    });
+  }
+
+  private async runPrompt(
+    prompt: string,
+    isRerun = false,
+    options?: { isAutoFix?: boolean; displayPrompt?: string },
+  ): Promise<void> {
     const cleanPrompt = prompt.trim();
     const attachedImg = this.pendingImageDataUrl;
     const attachedVis = this.pendingVisionInfo;
     if (!cleanPrompt && !attachedImg) return;
     const effectivePrompt = cleanPrompt || 'Подробно проанализируй и опиши это изображение.';
+    const displayPromptText = options?.displayPrompt?.trim() || effectivePrompt;
+    const isAutoFixTurn = Boolean(options?.isAutoFix);
+
+    if (!isAutoFixTurn) {
+      this.autoFixAttempt = 0;
+      this.autoFixCancelled = false;
+      this.codeStudio?.setAutoFixStatus(null);
+    }
 
     if (this.info.active_profile === 'unloaded' || this.info.model_config.unloaded) {
       this.statusNotice = 'Модель выгружена — выберите модель в верхнем меню или в «Модели».';
@@ -966,19 +1190,30 @@ export class AppUI {
     const abortCtrl = new AbortController();
     this.genAbortCtrl = abortCtrl;
 
-    // Collect completed prior dialogue turns for true multi-turn KV-Cache context!
-    const completedPrior = (
+    const genOriginMode = this.mode;
+    const codeCtx = genOriginMode === 'code' ? this.codeStudio.getActiveContext() : null;
+    const activeCodeRuntime: SandboxRuntime = codeCtx?.runtime ?? this.codeStudio?.getRuntime() ?? 'python';
+
+    // Collect completed prior dialogue turns for true multi-turn KV-Cache context.
+    // In Coding Studio mode, filter history to the currently selected language so switching tabs never biases the LLM to an old language!
+    const completedPriorAll = (
       isRerun && this.chatHistory.length > 0
         ? this.chatHistory.slice(0, -1)
         : this.chatHistory
     ).filter((t) => !t.isStreaming && t.fullAnswer);
 
+    const completedPrior =
+      genOriginMode === 'code'
+        ? completedPriorAll.filter((t) => t.codeRuntime === activeCodeRuntime)
+        : completedPriorAll;
+
     if (isRerun && this.chatHistory.length > 0) {
       this.chatHistory.pop();
     }
 
+    const historyLimit = genOriginMode === 'code' ? 6 : 8;
     const historyPayload = this.memoryEnabled
-      ? completedPrior.slice(-8).map((t) => ({ prompt: t.prompt, answer: t.fullAnswer }))
+      ? completedPrior.slice(-historyLimit).map((t) => ({ prompt: t.prompt, answer: t.fullAnswer }))
       : [];
 
     if (this.liveTokTimer !== null) {
@@ -997,6 +1232,9 @@ export class AppUI {
     this.isTypingDraft = false;
     this.isGenerating = true;
     this.startGenTimer(Boolean(attachedImg));
+    if (isAutoFixTurn) {
+      this.genStageLabel = `Авто-фикс (${this.autoFixAttempt}/${this.maxAutoFixAttempts}) · анализ ошибки`;
+    }
     this.followLiveStream = true;
     this.userPinnedInspector = false;
     this.samplingDirty = false;
@@ -1005,7 +1243,7 @@ export class AppUI {
       ? { kind: 'vision', label: 'Vision Encoder (ViT + mmproj)' }
       : { kind: 'tokenizer', label: 'Токенизация и проход промпта' };
     this.scene.clearSelection(false);
-    this.scene.setPromptInputText(effectivePrompt, true);
+    this.scene.setPromptInputText(displayPromptText, true);
     this.scene.setGeneratingState(true, () => this.stopGeneration());
 
     const activeFault: FaultConfig =
@@ -1017,7 +1255,7 @@ export class AppUI {
 
     // Instant 0ms feedback in Chat, 3D Summit Platform, 3D Memory Stack, and 3D Tower!
     const liveTurn = {
-      prompt: effectivePrompt,
+      prompt: displayPromptText,
       imageDataUrl: attachedImg,
       tokens: [] as string[],
       fullAnswer: '',
@@ -1029,11 +1267,13 @@ export class AppUI {
       elapsedSec: undefined as number | undefined,
       tokenCount: undefined as number | undefined,
       tokPerSec: undefined as number | undefined,
+      codeRuntime: genOriginMode === 'code' ? activeCodeRuntime : undefined,
+      isAutoFix: isAutoFixTurn,
     };
     this.chatHistory.push(liveTurn);
     if (this.chatHistory.length > 24) this.chatHistory.shift();
 
-    this.scene.renderStaticMemoryStack(completedPrior, this.memoryEnabled);
+    this.scene.renderStaticMemoryStack(completedPriorAll, this.memoryEnabled);
     this.scene.beginPrefillPhase(
       this.trace?.tokenization && this.trace.tokenization.prompt === effectivePrompt
         ? this.trace.tokenization
@@ -1054,37 +1294,24 @@ export class AppUI {
 
     let effSystemPrompt = this.systemPromptText.trim() || null;
     let effMaxTokens = this.maxNewTokens;
-    const genOriginMode = this.mode;
     if (genOriginMode === 'code') {
-      const ctx = this.attachCodeContext ? this.codeStudio.getActiveContext() : null;
-      const hasExistingCode = Boolean(ctx && ctx.code.trim().length > 0);
-      const codeSys = hasExistingCode
-        ? [
-            'Ты — опытный инженер-программист в среде DK NEURO Coding Sandbox.',
-            'КРИТИЧЕСКОЕ ПРАВИЛО ДЛЯ ПРАВОК КОДА: когда пользователь просит изменить, добавить, исправить или улучшить существующий файл, НЕ переписывай весь файл целиком!',
-            'Возвращай ТОЛЬКО точечные изменения в блоке ```patch с одним или несколькими фрагментами точно такого формата:',
-            '```patch',
-            '<<<<<<< SEARCH',
-            'точные существующие строки из файла (3–8 строк контекста, буква в букву)',
-            '=======',
-            'новые изменённые строки',
-            '>>>>>>> REPLACE',
-            '```',
-            'Полный файл в ```python / ```html / ```js / ```rust пиши ТОЛЬКО если пользователь явно просит создать совершенно новую программу с нуля или переписать на другой язык.',
-            'Для 3D используй Three.js ES modules: `import * as THREE from \'three\'; import { OrbitControls } from \'three/addons/controls/OrbitControls.js\';`.',
-            'Для Python графиков `plt.show()` автоматически сохраняет PNG. Для Rust используй только std.',
-          ].join('\n')
-        : [
-            'Ты — опытный инженер-программист в среде DK NEURO Coding Sandbox.',
-            'Пиши чистый, полностью самодостаточный, запускаемый код в одном fenced-блоке (```python, ```html, ```js, ```rust).',
-            'Для 3D используй HTML + Three.js ES modules: `import * as THREE from \'three\'; import { OrbitControls } from \'three/addons/controls/OrbitControls.js\';`.',
-            'Для Python графиков `plt.show()` автоматически сохраняет PNG. Для Rust используй только std.',
-          ].join(' ');
-      const ctxBlock = ctx
-        ? `\n\nТекущий открытый файл в песочнице (${ctx.filename}, ${ctx.runtime}):\n\`\`\`${ctx.runtime === 'web' ? 'html' : ctx.runtime}\n${ctx.code.slice(0, 2900)}\n\`\`\``
-        : '';
-      effSystemPrompt = (effSystemPrompt ? `${effSystemPrompt}\n\n` : '') + codeSys + ctxBlock;
-      effMaxTokens = Math.max(this.maxNewTokens, 1536);
+      const fname =
+        codeCtx?.filename ||
+        (activeCodeRuntime === 'web'
+          ? 'index.html'
+          : activeCodeRuntime === 'rust'
+            ? 'main.rs'
+            : activeCodeRuntime === 'node'
+              ? 'index.js'
+              : 'main.py');
+      const codeSys = this.buildCodeSystemPrompt(
+        activeCodeRuntime,
+        fname,
+        codeCtx?.code || '',
+        this.attachCodeContext || isAutoFixTurn,
+      );
+      effSystemPrompt = (effSystemPrompt ? `${effSystemPrompt}\n\n` : '') + codeSys;
+      effMaxTokens = Math.max(this.maxNewTokens, 1800);
     }
 
     try {
@@ -1200,17 +1427,8 @@ export class AppUI {
             this.renderBottomDock();
             this.renderInspector();
             if (genOriginMode === 'code' || this.autoApplyNextCodeReply) {
-              const autoRun = this.autoApplyNextCodeReply || true;
               this.autoApplyNextCodeReply = false;
-              const hunks = this.extractPatchHunks(evt.answer);
-              if (hunks.length > 0) {
-                this.codeStudio.applySearchReplacePatches(hunks, autoRun);
-              } else {
-                const blk = this.extractFirstCodeBlock(evt.answer);
-                if (blk) {
-                  this.codeStudio.loadCodeFromChat(blk.code, blk.lang, autoRun);
-                }
-              }
+              void this.handleCodeReplyAndAutoTest(evt.answer, activeCodeRuntime, isAutoFixTurn);
             }
           },
         },
@@ -2089,9 +2307,9 @@ export class AppUI {
         : '';
 
       return `
-        <div class="ag-turn">
-          <div class="ag-role user"><span>Вы${turn.imageDataUrl ? ' · 🖼 Vision' : ''}</span></div>
-          <div class="ag-user-msg">${imgThumbHtml}${this.escapeHtml(turn.prompt)}</div>
+        <div class="ag-turn ${turn.isAutoFix ? 'is-autofix' : ''}">
+          <div class="ag-role user ${turn.isAutoFix ? 'autofix' : ''}"><span>${turn.isAutoFix ? '🛠 Авто-тест / Песочница' : `Вы${turn.imageDataUrl ? ' · 🖼 Vision' : ''}`}</span></div>
+          <div class="ag-user-msg ${turn.isAutoFix ? 'autofix' : ''}">${imgThumbHtml}${this.escapeHtml(turn.prompt)}</div>
           <div class="ag-role assistant ${turn.isFault ? 'fault' : ''}">
             <span>DK NEURO</span>
             ${turn.faultName ? `<span>⚡ ${this.escapeHtml(turn.faultName)}</span>` : roleMetaHtml}
@@ -2150,20 +2368,98 @@ export class AppUI {
 
     if (this.mode === 'code') {
       const ctx = this.codeStudio?.getActiveContext();
+      const rt: SandboxRuntime = ctx?.runtime ?? this.codeStudio?.getRuntime() ?? 'python';
+      const rtMeta: Record<SandboxRuntime, { title: string; color: string; prompts: Array<[string, string]> }> = {
+        python: {
+          title: 'PYTHON 3',
+          color: '#7dd3fc',
+          prompts: [
+            [
+              'Фрактал Мандельброта',
+              'Напиши Python-скрипт с numpy и matplotlib, который строит красивый фрактал Мандельброта в тёмной теме через plt.show() и проверяет через assert форму и значения массива.',
+            ],
+            [
+              '3D-поверхность',
+              'Построй 3D-график поверхности sin(r)/r в matplotlib в тёмной теме через plt.show() и добавь assert-проверку максимума в центре.',
+            ],
+            [
+              'Сортировка + тесты',
+              'Напиши алгоритм быстрой сортировки на Python с набором assert-тестов (включая пустой список, дубликаты, отрицательные числа) и замером времени.',
+            ],
+          ],
+        },
+        web: {
+          title: 'HTML / THREE.JS',
+          color: '#6ee7b7',
+          prompts: [
+            [
+              'Солнечная система 3D',
+              "Напиши интерактивную 3D-сцену солнечной системы на Three.js (HTML + ES module import from 'three' и OrbitControls) со светящимся солнцем и орбитами планет.",
+            ],
+            [
+              'Галактика частиц',
+              "Создай в Three.js спиральную галактику из 6000 светящихся частиц с OrbitControls, плавным вращением и градиентом цветов от ядра к краям.",
+            ],
+            [
+              'Canvas физика',
+              'Напиши на HTML5 Canvas интерактивную симуляцию упругих столкновений 25 неоновых шаров с гравитацией и добавлением шаров по клику.',
+            ],
+          ],
+        },
+        node: {
+          title: 'NODE.JS',
+          color: '#fcd34d',
+          prompts: [
+            [
+              'Дейкстра + assert',
+              'Напиши на Node.js алгоритм Дейкстры для взвешенного графа, выведи таблицу кратчайших маршрутов и проверь корректность через node:assert.',
+            ],
+            [
+              'SVG-график (Node)',
+              'Напиши Node.js скрипт, который генерирует красивую столбиковую диаграмму в файл preview.svg в тёмной теме и проверяет расчёты через node:assert.',
+            ],
+          ],
+        },
+        rust: {
+          title: 'RUST (NATIVE)',
+          color: '#fb923c',
+          prompts: [
+            [
+              'Rust SVG-фрактал',
+              'Напиши программу на Rust (только std), которая рисует фрактальное дерево в тёмной теме в файл preview.svg и содержит #[cfg(test)] с юнит-тестами.',
+            ],
+            [
+              'Rust Raytracer (PPM)',
+              'Напиши на Rust (только std) мини-рейтрейсер 3D-сферы с мягким освещением и тенью, сохраняющий рендер 400x300 в preview.ppm (P6), плюс #[test] для 3D-векторов.',
+            ],
+            [
+              'Rust → HTML превью',
+              'Напиши программу на Rust (только std), которая вычисляет 3000 точек аттрактора Лоренца и сохраняет интерактивную 2D-анимацию в preview.html, плюс #[test].',
+            ],
+          ],
+        },
+      };
+      const curRt = rtMeta[rt] || rtMeta.python;
       controlsHtml = `
         <div class="hud-block">
           <div class="hud-label">
-            <span>Кодинг-песочница</span>
-            <span style="font-family:var(--font-mono);color:#7dd3fc;">${ctx ? this.escapeHtml(ctx.filename) : 'sandbox'}</span>
+            <span>Язык · <strong style="color:${curRt.color};">${curRt.title}</strong></span>
+            <span style="font-family:var(--font-mono);color:#94a3b8;">${ctx ? this.escapeHtml(ctx.filename) : 'sandbox'}</span>
+          </div>
+          <div style="font-size:10.5px;color:#94a3b8;line-height:1.4;margin-bottom:7px;">
+            Модель пишет строго на <strong style="color:${curRt.color};">${curRt.title}</strong>, сама прогоняет код/тесты и исправляет ошибки${rt === 'rust' ? ' · превью: SVG / HTML / PPM' : ''}.
           </div>
           <label class="cs-ctx-toggle">
             <input type="checkbox" id="chk-attach-code-ctx" ${this.attachCodeContext ? 'checked' : ''} />
             <span>Передавать открытый файл в контекст LLM</span>
           </label>
           <div class="cs-quick-prompts">
-            <button class="vis-preset-btn" data-code-prompt="Напиши интерактивную 3D-сцену солнечной системы на Three.js (HTML + ES module import from 'three' и OrbitControls) со светящимся солнцем и орбитами планет.">Three.js 3D</button>
-            <button class="vis-preset-btn" data-code-prompt="Напиши Python-скрипт с numpy и matplotlib, который строит красивый фрактал Мандельброта в тёмной теме и показывает его через plt.show().">Python Фрактал</button>
-            <button class="vis-preset-btn" data-code-prompt="Напиши программу на Rust (только std), которая вычисляет первые 30 чисел Фибоначчи и замеряет время решета Эратосфена до 1_000_000.">Rust Бенчмарк</button>
+            ${curRt.prompts
+              .map(
+                ([lbl, p]) =>
+                  `<button class="vis-preset-btn" data-code-prompt="${this.escapeAttr(p)}">${this.escapeHtml(lbl)}</button>`,
+              )
+              .join('')}
           </div>
         </div>
       `;

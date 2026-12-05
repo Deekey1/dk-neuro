@@ -3825,3 +3825,101 @@ body.is-col-resizing * {
   box-shadow: inset 0 0 0 1.5px rgba(52, 211, 153, 0.65);
   transition: box-shadow 0.45s ease;
 }
+
+/* ============================================================================
+ * Autonomous Self-Test / Auto-Fix Controls & Hero Rust/Python Preview
+ * ============================================================================ */
+.cs-btn.autofix-on {
+  border-color: rgba(56, 189, 248, 0.48);
+  background: rgba(14, 165, 233, 0.16);
+  color: #bae6fd;
+}
+
+.cs-btn.autofix-off {
+  border-color: rgba(148, 163, 184, 0.24);
+  background: rgba(15, 23, 42, 0.6);
+  color: #64748b;
+}
+
+.cs-test-banner {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 8px;
+  padding: 5px 12px;
+  font-family: var(--font-mono);
+  font-size: 11px;
+  border-bottom: 1px solid rgba(148, 163, 184, 0.2);
+}
+
+.cs-test-banner-left {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+}
+
+.cs-test-banner.testing {
+  color: #7dd3fc;
+  background: rgba(14, 165, 233, 0.12);
+  border-bottom-color: rgba(56, 189, 248, 0.28);
+}
+
+.cs-test-banner.fixing {
+  color: #fde68a;
+  background: rgba(245, 158, 11, 0.14);
+  border-bottom-color: rgba(251, 191, 36, 0.32);
+}
+
+.cs-test-banner.passed {
+  color: #86efac;
+  background: rgba(16, 185, 129, 0.12);
+  border-bottom-color: rgba(52, 211, 153, 0.28);
+}
+
+.cs-test-banner.failed {
+  color: #fda4af;
+  background: rgba(244, 63, 94, 0.13);
+  border-bottom-color: rgba(251, 113, 133, 0.32);
+}
+
+.cs-hero-preview-wrap {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 8px;
+  background: #050811;
+  overflow: auto;
+}
+
+.cs-hero-link {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 100%;
+  height: 100%;
+}
+
+.cs-hero-img {
+  max-width: 100%;
+  max-height: 100%;
+  width: auto;
+  height: auto;
+  object-fit: contain;
+  border-radius: 6px;
+}
+
+.ag-role.user.autofix {
+  color: #fbbf24;
+}
+
+.ag-user-msg.autofix {
+  border-left-color: rgba(251, 191, 36, 0.55);
+  background: rgba(245, 158, 11, 0.08);
+  color: #fde68a;
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  white-space: pre-wrap;
+}

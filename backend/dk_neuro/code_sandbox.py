@@ -114,30 +114,48 @@ for (const n of [10, 25, 50, 75]) {
 '''
     },
     "rust": {
-        "main.rs": '''// Rust песочница DK NEURO (компиляция rustc -O + запуск в macOS Seatbelt)
-fn sieve(limit: usize) -> Vec<usize> {
-    let mut is_prime = vec![true; limit + 1];
-    is_prime[0] = false;
-    if limit >= 1 { is_prime[1] = false; }
-    let mut p = 2;
-    while p * p <= limit {
-        if is_prime[p] {
-            let mut m = p * p;
-            while m <= limit {
-                is_prime[m] = false;
-                m += p;
-            }
-        }
-        p += 1;
-    }
-    is_prime.iter().enumerate().filter_map(|(i, &ok)| ok.then_some(i)).collect()
+        "main.rs": '''// Rust песочница DK NEURO: нативная компиляция rustc -O + превью SVG/HTML/PPM + автотесты #[test]
+use std::f64::consts::PI;
+use std::fs;
+
+fn fibonacci_spiral_points(n: usize) -> Vec<(f64, f64, f64)> {
+    let golden = PI * (3.0 - 5.0_f64.sqrt());
+    (0..n)
+        .map(|i| {
+            let r = 14.0 * (i as f64).sqrt();
+            let theta = i as f64 * golden;
+            (260.0 + r * theta.cos(), 200.0 + r * theta.sin(), 2.2 + (i as f64 / n as f64) * 4.5)
+        })
+        .collect()
 }
 
 fn main() {
-    let primes = sieve(200);
-    println!("Найдено простых чисел до 200: {}", primes.len());
-    println!("Первые 15: {:?}", &primes[..15]);
-    println!("Последние 5: {:?}", &primes[primes.len() - 5..]);
+    let pts = fibonacci_spiral_points(180);
+    let mut svg = String::from(
+        r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 520 400" style="background:#070b14">"##,
+    );
+    svg.push_str(r##"<text x="18" y="28" fill="#7dd3fc" font-family="monospace" font-size="13">Rust Native SVG Preview · Phyllotaxis (180 точек)</text>"##);
+    for (idx, (x, y, rad)) in pts.iter().enumerate() {
+        let hue = (195.0 + (idx as f64 / pts.len() as f64) * 140.0) % 360.0;
+        svg.push_str(&format!(
+            r#"<circle cx="{x:.1}" cy="{y:.1}" r="{rad:.2}" fill="hsl({hue:.0},85%,62%)" fill-opacity="0.86"/>"#
+        ));
+    }
+    svg.push_str("</svg>");
+    fs::write("preview.svg", svg).expect("failed to write preview.svg");
+    println!("Rust сгенерировал preview.svg ({} узлов) на нативном M4 ARM64!", pts.len());
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_spiral_count() {
+        let pts = fibonacci_spiral_points(50);
+        assert_eq!(pts.len(), 50);
+        assert!(pts[0].2 > 0.0);
+    }
 }
 '''
     },
@@ -400,6 +418,24 @@ class CodeSandboxManager:
         return "\n".join(lines) + "\n"
 
     def _scan_artifacts(self, session_id: str, sdir: Path, before_mtimes: Dict[str, float]) -> List[Dict[str, Any]]:
+        # Auto-convert raw PPM/PGM/BMP buffers (e.g. from pure-std Rust raytracers) into crisp PNGs!
+        for raw_img in sorted(sdir.rglob("*")):
+            if not raw_img.is_file():
+                continue
+            rel_raw = str(raw_img.relative_to(sdir)).replace("\\", "/")
+            if any(part.startswith(".dk_") for part in rel_raw.split("/")):
+                continue
+            if raw_img.suffix.lower() in (".ppm", ".pgm", ".bmp"):
+                is_fresh = (rel_raw not in before_mtimes) or (raw_img.stat().st_mtime > before_mtimes[rel_raw] + 1e-3)
+                if is_fresh:
+                    try:
+                        from PIL import Image
+                        png_out = raw_img.with_suffix(".png")
+                        with Image.open(raw_img) as im:
+                            im.convert("RGB").save(png_out, format="PNG")
+                    except Exception:
+                        pass
+
         artifacts: List[Dict[str, Any]] = []
         for f in sorted(sdir.rglob("*")):
             if not f.is_file():
@@ -421,7 +457,7 @@ class CodeSandboxManager:
                 kind = "text"
             else:
                 continue
-            if not is_new_or_mod and kind not in ("image", "svg"):
+            if not is_new_or_mod and kind not in ("image", "svg", "html"):
                 continue
             artifacts.append({
                 "path": rel,
@@ -429,6 +465,9 @@ class CodeSandboxManager:
                 "kind": kind,
                 "url": f"/api/sandbox/{session_id}/artifact/{rel}?t={int(f.stat().st_mtime * 1000)}",
             })
+        # Prioritize visual preview artifacts (preview.html / preview.svg / images) first
+        order_map = {"html": 0, "svg": 1, "image": 2, "text": 3, "other": 4}
+        artifacts.sort(key=lambda a: (0 if a["path"].startswith("preview.") else 1, order_map.get(a["kind"], 5), a["path"]))
         return artifacts
 
     def run_stream(
@@ -455,13 +494,22 @@ class CodeSandboxManager:
         tmp_dir = sdir / ".dk_tmp"
         tmp_dir.mkdir(exist_ok=True)
 
-        # Clean old auto-generated plot_*.png before a fresh Python run
+        # Clean old auto-generated plot_*.png / preview.* artifacts before a fresh run
         if runtime == "python":
             for old_p in sdir.glob("plot_*.png"):
                 try:
                     old_p.unlink()
                 except OSError:
                     pass
+        if runtime in ("python", "node", "rust"):
+            for preview_name in ("preview.svg", "preview.html", "preview.htm", "preview.ppm", "preview.pgm", "preview.bmp", "preview.png"):
+                if preview_name != entry:
+                    p_old = sdir / preview_name
+                    if p_old.exists() and p_old.is_file():
+                        try:
+                            p_old.unlink()
+                        except OSError:
+                            pass
 
         before_mtimes: Dict[str, float] = {}
         for f in sdir.rglob("*"):
@@ -508,11 +556,13 @@ class CodeSandboxManager:
                 }
                 return
             out_bin = tmp_dir / "dk_rust_bin"
-            if out_bin.exists():
-                try:
-                    out_bin.unlink()
-                except OSError:
-                    pass
+            test_bin = tmp_dir / "dk_rust_test"
+            for old_b in (out_bin, test_bin):
+                if old_b.exists():
+                    try:
+                        old_b.unlink()
+                    except OSError:
+                        pass
             rs_cmd = [rs_bin, "-O", str(entry_path), "-o", str(out_bin)]
             clt_clang = Path("/Library/Developer/CommandLineTools/usr/bin/clang")
             clt_sdk = Path("/Library/Developer/CommandLineTools/SDKs/MacOSX.sdk")
@@ -524,6 +574,17 @@ class CodeSandboxManager:
                 ("compile", rs_cmd),
                 ("run", [str(out_bin)]),
             ]
+            # Automatically compile and run Rust unit tests if #[test] is present in the source!
+            try:
+                src_txt = entry_path.read_text(encoding="utf-8", errors="replace")
+                if "#[test]" in src_txt:
+                    rs_test_cmd = [rs_bin, "--test", str(entry_path), "-o", str(test_bin)]
+                    if clt_clang.exists():
+                        rs_test_cmd.extend(["-C", f"linker={clt_clang}"])
+                    exec_steps.append(("compile_test", rs_test_cmd))
+                    exec_steps.append(("run_test", [str(test_bin), "--nocapture"]))
+            except Exception:
+                pass
         else:
             yield {"type": "error", "message": f"Рантайм {runtime} исполняется на клиенте (iframe)"}
             return
@@ -558,6 +619,8 @@ class CodeSandboxManager:
                 break
             if phase_name == "compile":
                 yield {"type": "stdout", "text": f"$ rustc -O {entry}\n"}
+            elif phase_name == "compile_test":
+                yield {"type": "stdout", "text": f"\n$ rustc --test {entry} (авто-тесты)\n"}
 
             cmd = [sb_exec, "-f", str(sb_profile_path), *raw_cmd] if use_sb else raw_cmd
             proc = subprocess.Popen(
@@ -569,7 +632,7 @@ class CodeSandboxManager:
                 text=True,
                 bufsize=1,
                 start_new_session=True,
-                preexec_fn=_preexec_limits if phase_name == "run" else None,
+                preexec_fn=_preexec_limits if phase_name in ("run", "run_test") else None,
             )
             with self._lock:
                 self._active_procs[session_id] = proc
@@ -596,7 +659,7 @@ class CodeSandboxManager:
             t_out.start()
             t_err.start()
 
-            step_deadline = time.time() + (timeout_sec + (20 if phase_name == "compile" else 0))
+            step_deadline = time.time() + (timeout_sec + (20 if phase_name in ("compile", "compile_test") else 0))
 
             try:
                 while True:
