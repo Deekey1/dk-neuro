@@ -40,7 +40,22 @@ app.add_middleware(
 
 @app.middleware("http")
 async def add_cache_control_headers(request: Request, call_next):
+    if request.method == "OPTIONS":
+        from fastapi.responses import Response
+        resp = Response(status_code=204)
+        origin = request.headers.get("origin", "*")
+        resp.headers["Access-Control-Allow-Origin"] = origin
+        resp.headers["Access-Control-Allow-Methods"] = "GET, POST, PUT, DELETE, OPTIONS"
+        resp.headers["Access-Control-Allow-Headers"] = request.headers.get(
+            "access-control-request-headers", "*"
+        )
+        if request.headers.get("access-control-request-private-network") == "true":
+            resp.headers["Access-Control-Allow-Private-Network"] = "true"
+        resp.headers["Access-Control-Max-Age"] = "600"
+        return resp
     response = await call_next(request)
+    if request.headers.get("origin"):
+        response.headers.setdefault("Access-Control-Allow-Private-Network", "true")
     path = request.url.path
     if path.startswith("/assets/"):
         response.headers["Cache-Control"] = "public, max-age=31536000, immutable"
@@ -49,6 +64,18 @@ async def add_cache_control_headers(request: Request, call_next):
         response.headers["Pragma"] = "no-cache"
         response.headers["Expires"] = "0"
     return response
+
+
+@app.get("/api/health")
+def health_check() -> Dict[str, Any]:
+    return {
+        "status": "ok",
+        "service": "dk-neuro-bridge",
+        "version": "1.0.0",
+        "pna": True,
+        "active_profile": engine.active_profile,
+        "active_model_id": engine.active_model_id,
+    }
 
 
 class FaultInput(BaseModel):

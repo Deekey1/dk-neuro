@@ -1,3 +1,11 @@
+import { runtimeManager } from './runtime/runtimeManager';
+import {
+  createVirtualSandboxSession,
+  deleteVirtualSandboxFile,
+  listVirtualSandboxFiles,
+  runVirtualSandbox,
+  saveVirtualSandboxFile,
+} from './runtime/traceSynth';
 import type {
   FaultConfig,
   GenerateTraceResponse,
@@ -16,8 +24,21 @@ import type {
   VisionInitInfo,
 } from './types';
 
+function apiUrl(path: string): string {
+  return runtimeManager.resolveApiUrl(path);
+}
+
+export function resolveArtifactUrl(url: string): string {
+  if (!url) return url;
+  if (/^(https?:|data:|blob:)/i.test(url)) return url;
+  return runtimeManager.hasFullBridge() ? apiUrl(url) : url;
+}
+
 export async function fetchModelInfo(): Promise<ModelInfoResponse> {
-  const res = await fetch('/api/info');
+  if (!runtimeManager.hasFullBridge()) {
+    return runtimeManager.getClientModelInfo();
+  }
+  const res = await fetch(apiUrl('/api/info'));
   if (!res.ok) throw new Error(`API error: ${res.status}`);
   return res.json();
 }
@@ -44,7 +65,7 @@ export async function streamGenerateTrace(
       tokenization: TokenizationTrace;
       vision_init?: VisionInitInfo | null;
       fault: FaultConfig;
-      model_params: ModelInfoResponse['params'];
+      model_params: GenerateTraceResponse['model_params'];
     }) => void;
     onStep: (evt: {
       step: TokenStepTrace;
@@ -71,7 +92,12 @@ export async function streamGenerateTrace(
   },
   signal?: AbortSignal,
 ): Promise<void> {
-  const res = await fetch('/api/generate_stream', {
+  if (!runtimeManager.hasFullBridge()) {
+    await runtimeManager.streamGenerateClient(params, handlers, signal);
+    return;
+  }
+
+  const res = await fetch(apiUrl('/api/generate_stream'), {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(params),
@@ -117,7 +143,42 @@ export async function fetchGenerateTrace(params: {
   top_k?: number;
   fault?: FaultConfig;
 }): Promise<GenerateTraceResponse> {
-  const res = await fetch('/api/generate', {
+  if (!runtimeManager.hasFullBridge()) {
+    let tok!: TokenizationTrace;
+    const steps: TokenStepTrace[] = [];
+    let answer = '';
+    let genIds: number[] = [];
+    let genToks: string[] = [];
+    let healthy: GenerateTraceResponse['healthy_comparison'] = null;
+    await runtimeManager.streamGenerateClient(params, {
+      onInit: (e) => {
+        tok = e.tokenization;
+      },
+      onStep: (e) => {
+        steps.push(e.step);
+        answer = e.answer;
+      },
+      onDone: (e) => {
+        answer = e.answer;
+        genIds = e.generated_token_ids;
+        genToks = e.generated_tokens;
+        healthy = e.healthy_comparison;
+      },
+    });
+    const info = runtimeManager.getClientModelInfo();
+    return {
+      prompt: params.prompt,
+      answer,
+      tokenization: tok,
+      generated_token_ids: genIds,
+      generated_tokens: genToks,
+      steps,
+      fault: params.fault || { mode: 'none', intensity: 1, target_layer: 2, disabled_expert: -1 },
+      healthy_comparison: healthy,
+      model_params: info.params,
+    };
+  }
+  const res = await fetch(apiUrl('/api/generate'), {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(params),
@@ -127,7 +188,10 @@ export async function fetchGenerateTrace(params: {
 }
 
 export async function fetchTokenize(prompt: string): Promise<TokenizationTrace> {
-  const res = await fetch('/api/tokenize', {
+  if (!runtimeManager.hasFullBridge()) {
+    return runtimeManager.tokenizeClient(prompt);
+  }
+  const res = await fetch(apiUrl('/api/tokenize'), {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ prompt }),
@@ -141,7 +205,10 @@ export async function postResetModel(): Promise<{
   step: number;
   probes: Array<{ prompt: string; output: string }>;
 }> {
-  const res = await fetch('/api/model/reset', { method: 'POST' });
+  if (!runtimeManager.hasFullBridge()) {
+    throw new Error('Открытое обучение (PyTorch Backprop) доступно только при подключении DK NEURO Local Bridge (http://127.0.0.1:8000).');
+  }
+  const res = await fetch(apiUrl('/api/model/reset'), { method: 'POST' });
   if (!res.ok) throw new Error(`Reset error: ${res.status}`);
   return res.json();
 }
@@ -152,13 +219,19 @@ export async function postRestoreModel(): Promise<{
   probes: Array<{ prompt: string; output: string }>;
   loss_history: Array<{ step: number; ce_loss: number; aux_loss: number; perplexity: number }>;
 }> {
-  const res = await fetch('/api/model/restore', { method: 'POST' });
+  if (!runtimeManager.hasFullBridge()) {
+    throw new Error('Восстановление чекпоинта требует DK NEURO Local Bridge.');
+  }
+  const res = await fetch(apiUrl('/api/model/restore'), { method: 'POST' });
   if (!res.ok) throw new Error(`Restore error: ${res.status}`);
   return res.json();
 }
 
 export async function postSingleTrainStep(): Promise<TrainStepRecord> {
-  const res = await fetch('/api/train/step', { method: 'POST' });
+  if (!runtimeManager.hasFullBridge()) {
+    throw new Error('Обучение (Backprop) доступно только с подключённым DK NEURO Local Bridge.');
+  }
+  const res = await fetch(apiUrl('/api/train/step'), { method: 'POST' });
   if (!res.ok) throw new Error(`Train step error: ${res.status}`);
   return res.json();
 }
@@ -170,7 +243,8 @@ export async function postLoadUltraCheckpoint(): Promise<{
   expected_path?: string;
   probes?: Array<{ prompt: string; output: string }>;
 }> {
-  const res = await fetch('/api/model/load_ultra', { method: 'POST' });
+  if (!runtimeManager.hasFullBridge()) return { status: 'missing' };
+  const res = await fetch(apiUrl('/api/model/load_ultra'), { method: 'POST' });
   if (!res.ok) throw new Error(`Load ultra error: ${res.status}`);
   return res.json();
 }
@@ -180,7 +254,10 @@ export async function postSwitchModel(target: string): Promise<{
   profile?: string;
   model_id?: string;
 }> {
-  const res = await fetch('/api/model/switch', {
+  if (!runtimeManager.hasFullBridge()) {
+    return { status: 'unavailable' };
+  }
+  const res = await fetch(apiUrl('/api/model/switch'), {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ target }),
@@ -196,13 +273,36 @@ export async function postUnloadModel(): Promise<{
   active_profile?: string;
   active_model_id?: string;
 }> {
-  const res = await fetch('/api/model/unload', { method: 'POST' });
+  if (runtimeManager.getMode() === 'browser_gguf') {
+    await runtimeManager.switchToDemo();
+    return { status: 'unloaded', active_profile: 'demo', active_model_id: 'demo-zero-weights' };
+  }
+  if (!runtimeManager.hasFullBridge()) {
+    await runtimeManager.switchToDemo();
+    return { status: 'unloaded', active_profile: 'demo', active_model_id: 'demo-zero-weights' };
+  }
+  const res = await fetch(apiUrl('/api/model/unload'), { method: 'POST' });
   if (!res.ok) throw new Error(`Unload model error: ${res.status}`);
   return res.json();
 }
 
 export async function fetchModelsLibrary(): Promise<ModelsLibraryResponse> {
-  const res = await fetch('/api/models/library');
+  if (!runtimeManager.hasFullBridge()) {
+    return {
+      hardware: {
+        ram_total_gb: 0,
+        disk_free_gb: 0,
+        disk_total_gb: 0,
+        device: 'browser',
+        accelerator: 'Web (без Local Bridge)',
+        checkpoints_dir: 'Локальный диск пользователя',
+      },
+      active_model_id: runtimeManager.getClientModelInfo().active_model_id || 'demo',
+      models: [],
+      active_downloads: [],
+    };
+  }
+  const res = await fetch(apiUrl('/api/models/library'));
   if (!res.ok) throw new Error(`Library error: ${res.status}`);
   return res.json();
 }
@@ -211,8 +311,11 @@ export async function searchRemoteModels(
   query: string,
   source: 'hf' | 'github' = 'hf',
 ): Promise<RemoteSearchResponse> {
+  if (!runtimeManager.hasFullBridge()) {
+    throw new Error('Для прямого поиска/скачивания на диск подключите DK NEURO Local Bridge.');
+  }
   const qs = new URLSearchParams({ q: query, source, limit: '18' }).toString();
-  const res = await fetch(`/api/models/search?${qs}`);
+  const res = await fetch(apiUrl(`/api/models/search?${qs}`));
   if (!res.ok) throw new Error(`Search error: ${res.status}`);
   return res.json();
 }
@@ -223,7 +326,10 @@ export async function inspectRemoteModel(
   token?: string,
   quant?: string,
 ): Promise<RemoteInspectResponse> {
-  const res = await fetch('/api/models/inspect', {
+  if (!runtimeManager.hasFullBridge()) {
+    throw new Error('Инспекция репозиториев требует DK NEURO Local Bridge.');
+  }
+  const res = await fetch(apiUrl('/api/models/inspect'), {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ ref, source, token: token || null, quant: quant || null }),
@@ -239,7 +345,10 @@ export async function startModelDownload(params: {
   token?: string;
   quant?: string;
 }): Promise<{ status: string; job?: ModelDownloadJob; message?: string }> {
-  const res = await fetch('/api/models/download', {
+  if (!runtimeManager.hasFullBridge()) {
+    throw new Error('Загрузка весов на диск выполняется только при подключённом DK NEURO Local Bridge.');
+  }
+  const res = await fetch(apiUrl('/api/models/download'), {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(params),
@@ -249,7 +358,7 @@ export async function startModelDownload(params: {
 }
 
 export async function cancelModelDownload(model_id: string): Promise<{ status: string; model_id: string }> {
-  const res = await fetch('/api/models/download/cancel', {
+  const res = await fetch(apiUrl('/api/models/download/cancel'), {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ model_id }),
@@ -261,7 +370,7 @@ export async function cancelModelDownload(model_id: string): Promise<{ status: s
 export async function deleteInstalledModel(
   model_id: string,
 ): Promise<{ status: string; model_id?: string; freed_gb?: number; message?: string }> {
-  const res = await fetch(`/api/models/${encodeURIComponent(model_id)}`, {
+  const res = await fetch(apiUrl(`/api/models/${encodeURIComponent(model_id)}`), {
     method: 'DELETE',
   });
   if (!res.ok) throw new Error(`Delete error: ${res.status}`);
@@ -271,7 +380,7 @@ export async function deleteInstalledModel(
 export async function ensureModelMmproj(
   model_id: string,
 ): Promise<{ status: string; mmproj?: string; job?: ModelDownloadJob }> {
-  const res = await fetch(`/api/models/${encodeURIComponent(model_id)}/ensure_mmproj`, {
+  const res = await fetch(apiUrl(`/api/models/${encodeURIComponent(model_id)}/ensure_mmproj`), {
     method: 'POST',
   });
   if (!res.ok) throw new Error(`Ensure mmproj error: ${res.status}`);
@@ -279,7 +388,10 @@ export async function ensureModelMmproj(
 }
 
 export async function analyzeVisionImage(imageDataUrl: string): Promise<VisionInitInfo> {
-  const res = await fetch('/api/vision/analyze', {
+  if (!runtimeManager.hasFullBridge()) {
+    return runtimeManager.analyzeVisionClient(imageDataUrl);
+  }
+  const res = await fetch(apiUrl('/api/vision/analyze'), {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ image: imageDataUrl }),
@@ -290,7 +402,10 @@ export async function analyzeVisionImage(imageDataUrl: string): Promise<VisionIn
 
 // --- Coding Sandbox API ---
 export async function createSandboxSession(template: SandboxRuntime = 'python'): Promise<SandboxSessionResponse> {
-  const res = await fetch('/api/sandbox/session', {
+  if (!runtimeManager.hasFullBridge()) {
+    return createVirtualSandboxSession(template);
+  }
+  const res = await fetch(apiUrl('/api/sandbox/session'), {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ template }),
@@ -300,7 +415,10 @@ export async function createSandboxSession(template: SandboxRuntime = 'python'):
 }
 
 export async function listSandboxFiles(sessionId: string): Promise<{ files: SandboxFileInfo[] }> {
-  const res = await fetch(`/api/sandbox/${encodeURIComponent(sessionId)}/files`);
+  if (!runtimeManager.hasFullBridge() || sessionId.startsWith('browser-sb-')) {
+    return listVirtualSandboxFiles(sessionId);
+  }
+  const res = await fetch(apiUrl(`/api/sandbox/${encodeURIComponent(sessionId)}/files`));
   if (!res.ok) throw new Error(`Sandbox list files error: ${res.status}`);
   return res.json();
 }
@@ -310,7 +428,10 @@ export async function saveSandboxFile(
   path: string,
   content: string,
 ): Promise<{ status: string; path: string; size: number }> {
-  const res = await fetch(`/api/sandbox/${encodeURIComponent(sessionId)}/file`, {
+  if (!runtimeManager.hasFullBridge() || sessionId.startsWith('browser-sb-')) {
+    return saveVirtualSandboxFile(sessionId, path, content);
+  }
+  const res = await fetch(apiUrl(`/api/sandbox/${encodeURIComponent(sessionId)}/file`), {
     method: 'PUT',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ path, content }),
@@ -320,8 +441,11 @@ export async function saveSandboxFile(
 }
 
 export async function deleteSandboxFile(sessionId: string, path: string): Promise<{ status: string }> {
+  if (!runtimeManager.hasFullBridge() || sessionId.startsWith('browser-sb-')) {
+    return deleteVirtualSandboxFile(sessionId, path);
+  }
   const res = await fetch(
-    `/api/sandbox/${encodeURIComponent(sessionId)}/file?path=${encodeURIComponent(path)}`,
+    apiUrl(`/api/sandbox/${encodeURIComponent(sessionId)}/file?path=${encodeURIComponent(path)}`),
     { method: 'DELETE' },
   );
   if (!res.ok) throw new Error(`Sandbox delete error: ${res.status}`);
@@ -329,7 +453,10 @@ export async function deleteSandboxFile(sessionId: string, path: string): Promis
 }
 
 export async function stopSandboxRun(sessionId: string): Promise<{ status: string }> {
-  const res = await fetch(`/api/sandbox/${encodeURIComponent(sessionId)}/stop`, { method: 'POST' });
+  if (!runtimeManager.hasFullBridge() || sessionId.startsWith('browser-sb-')) {
+    return { status: 'stopped' };
+  }
+  const res = await fetch(apiUrl(`/api/sandbox/${encodeURIComponent(sessionId)}/stop`), { method: 'POST' });
   if (!res.ok) throw new Error(`Sandbox stop error: ${res.status}`);
   return res.json();
 }
@@ -340,7 +467,11 @@ export async function streamSandboxRun(
   onEvent: (evt: SandboxRunStreamEvent) => void,
   signal?: AbortSignal,
 ): Promise<void> {
-  const res = await fetch(`/api/sandbox/${encodeURIComponent(sessionId)}/run`, {
+  if (!runtimeManager.hasFullBridge() || sessionId.startsWith('browser-sb-')) {
+    await runVirtualSandbox(sessionId, params.runtime, params.entry, onEvent);
+    return;
+  }
+  const res = await fetch(apiUrl(`/api/sandbox/${encodeURIComponent(sessionId)}/run`), {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(params),
@@ -374,12 +505,15 @@ export class TrainSocket {
     onStatus?: (state: string) => void;
   }): Promise<void> {
     return new Promise((resolve, reject) => {
+      if (!runtimeManager.hasFullBridge()) {
+        reject(new Error('Живое обучение (PyTorch Backprop) требует подключения DK NEURO Local Bridge (http://127.0.0.1:8000).'));
+        return;
+      }
       if (this.ws && this.ws.readyState === WebSocket.OPEN) {
         resolve();
         return;
       }
-      const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-      const url = `${proto}//${window.location.host}/ws/train`;
+      const url = runtimeManager.resolveWsUrl('/ws/train');
       const ws = new WebSocket(url);
       this.ws = ws;
 

@@ -10,8 +10,10 @@ import {
   streamGenerateTrace,
   TrainSocket,
 } from '../api';
+import { runtimeManager } from '../runtime/runtimeManager';
 import { getThermalHex, NeuroScene } from '../scene/NeuroScene';
 import { CodeStudioPanel, type PatchHunk } from './CodeStudioPanel';
+import { ConnectModal, type ConnectTab } from './ConnectModal';
 import { ModelBrowserModal } from './ModelBrowserModal';
 import type {
   AgentCapsuleState,
@@ -173,6 +175,7 @@ export class AppUI {
   private sceneCollapsed = false;
   private isSwitchingModel = false;
   private modelBrowser!: ModelBrowserModal;
+  private connectModal!: ConnectModal;
   private libraryCache: ModelsLibraryResponse | null = null;
   private visConfig: SceneVisibilityConfig = {
     promptAnswer: true,
@@ -473,6 +476,12 @@ export class AppUI {
       },
     });
 
+    this.connectModal = new ConnectModal({
+      onConnectionChanged: async () => {
+        await this.reloadAfterConnectionChange();
+      },
+    });
+
     this.info = await fetchModelInfo();
     this.lossHistory = this.info.loss_history.map((h) => ({
       step: h.step,
@@ -492,7 +501,9 @@ export class AppUI {
     this.renderLeftPanel();
     this.renderInspector();
     this.renderBottomDock();
-    this.modelBrowser.refreshLibrary(true);
+    if (runtimeManager.hasFullBridge()) {
+      this.modelBrowser.refreshLibrary(true);
+    }
 
     document.addEventListener('click', () => {
       if (this.showVisMenu || this.showModelMenu) {
@@ -504,6 +515,39 @@ export class AppUI {
 
     this.startContinuousPlaybackLoop();
     this.startModelDownloadWatcher();
+  }
+
+  private async reloadAfterConnectionChange(): Promise<void> {
+    this.showModelMenu = false;
+    this.libraryCache = null;
+    this.info = await fetchModelInfo();
+    this.lossHistory = this.info.loss_history.map((h) => ({
+      step: h.step,
+      ce_loss: h.ce_loss,
+      perplexity: h.perplexity,
+    }));
+    this.scene.configureArchitecture(
+      this.info.model_config.n_layers,
+      this.info.model_config.n_heads,
+      this.info.model_config.n_experts,
+    );
+    this.scene.setLoopedArchMode(Boolean(this.info.model_config.is_looped));
+    this.syncSceneModelBadge();
+    const badge = runtimeManager.getModeBadgeText();
+    this.statusNotice = `Режим: ${badge.full}`;
+    if (runtimeManager.hasFullBridge()) {
+      void this.modelBrowser.refreshLibrary(true);
+    }
+    this.renderTopBar();
+    this.renderLeftPanel();
+    this.renderBottomDock();
+    this.renderInspector();
+  }
+
+  private openConnectHub(tab?: ConnectTab): void {
+    this.showModelMenu = false;
+    this.showVisMenu = false;
+    this.connectModal?.open(tab);
   }
 
   private startModelDownloadWatcher(): void {
@@ -3028,6 +3072,19 @@ export class AppUI {
       modelBtnOn = true;
     }
 
+    const rtMode = runtimeManager.getMode();
+    const rtBadge = runtimeManager.getModeBadgeText();
+    if (rtMode === 'demo') {
+      modelBtnLabel = '🎬 Демо (0 МБ) ▾';
+      modelBtnOn = false;
+    } else if (rtMode === 'browser_gguf') {
+      modelBtnLabel = `📂 ${this.info.model_config.model_name.slice(0, 20)} ▾`;
+      modelBtnOn = true;
+    } else if (rtMode === 'openai_compat') {
+      modelBtnLabel = `⚡ ${this.info.model_config.model_name.slice(0, 22)} ▾`;
+      modelBtnOn = true;
+    }
+
     const ejectIconSvg = `<svg class="eject-ico" viewBox="0 0 12 12" width="10" height="10" aria-hidden="true"><path d="M6 2L11 7.2H1L6 2ZM1 9H11V10.5H1V9Z" fill="currentColor"/></svg>`;
 
     const installedLibModels = (this.libraryCache?.models ?? []).filter((m) => m.installed);
@@ -3214,8 +3271,16 @@ export class AppUI {
           }
           ${modelMenuHtml}
         </div>
-        <button class="top-action-btn ${activeDls.length > 0 ? 'active' : ''}" id="btn-open-model-browser" title="Браузер и загрузчик моделей (Hugging Face + GitHub)">
-          ${modelsBtnLabel}
+        <button
+          class="top-action-btn ${rtMode === 'demo' ? 'connect-pulse' : ''}"
+          id="btn-open-connect-hub"
+          style="border-color:${rtBadge.color}55;color:${rtBadge.color};"
+          title="${this.escapeAttr(rtBadge.full)} — открыть выбор локальных весов, VRAM-проверку и инструкцию для AI-агента"
+        >
+          ${rtMode === 'demo' ? '🔌 Подключить веса' : `🔌 ${this.escapeHtml(rtBadge.short)}`}
+        </button>
+        <button class="top-action-btn ${activeDls.length > 0 ? 'active' : ''}" id="btn-open-model-browser" title="${runtimeManager.hasFullBridge() ? 'Браузер и загрузчик моделей (Hugging Face + GitHub)' : 'Совместимость моделей, VRAM и инструкция для AI-агента'}">
+          ${runtimeManager.hasFullBridge() ? modelsBtnLabel : '💻 VRAM / Модели'}
         </button>
         <button
           class="top-action-btn ${this.sceneCollapsed ? 'active' : ''}"
@@ -3246,7 +3311,7 @@ export class AppUI {
         this.mode = nextMode;
         this.applyInspectorLayout();
         if (this.mode === 'code') {
-          this.codeStudio.ensureInitialized('python');
+          this.codeStudio.ensureInitialized(runtimeManager.hasFullBridge() ? 'python' : 'web');
           this.scene.update3DAnswerReadout({
             tokens: [],
             activeStepIdx: 0,
@@ -3300,6 +3365,10 @@ export class AppUI {
 
     document.getElementById('btn-load-ultra')?.addEventListener('click', async (e) => {
       e.stopPropagation();
+      if (!runtimeManager.hasFullBridge()) {
+        this.openConnectHub(runtimeManager.getMode() === 'openai_compat' ? 'local' : 'browser');
+        return;
+      }
       if (
         this.info.active_profile === 'qwen_moe' ||
         this.info.active_profile === 'inkling2' ||
@@ -3336,7 +3405,7 @@ export class AppUI {
         this.statusNotice = `Загрузка ${file.name}...`;
         this.renderLeftPanel();
         const buf = await file.arrayBuffer();
-        const upRes = await fetch('/api/model/upload_ultra', {
+        const upRes = await fetch(runtimeManager.resolveApiUrl('/api/model/upload_ultra'), {
           method: 'POST',
           headers: { 'Content-Type': 'application/octet-stream' },
           body: buf,
@@ -3361,10 +3430,19 @@ export class AppUI {
       this.unloadActiveModel();
     });
 
+    document.getElementById('btn-open-connect-hub')?.addEventListener('click', (e) => {
+      e.stopPropagation();
+      this.openConnectHub();
+    });
+
     document.getElementById('btn-open-model-browser')?.addEventListener('click', (e) => {
       e.stopPropagation();
       this.showModelMenu = false;
       this.showVisMenu = false;
+      if (!runtimeManager.hasFullBridge()) {
+        this.openConnectHub('hardware');
+        return;
+      }
       this.modelBrowser.open('catalog');
     });
 
@@ -4251,13 +4329,19 @@ export class AppUI {
     }
 
     const chatBadge =
-      this.info.active_profile === 'unloaded'
-        ? 'ВЫГРУЖЕНА'
-        : this.info.active_profile === 'inkling2'
-          ? 'INKLING2 · 3×12'
-          : this.info.active_profile === 'gguf'
-            ? `GGUF · ${this.info.model_config.model_name.replace(/^DK NEURO ·\s*/i, '').replace(/\s*\([^)]*\)\s*$/, '').slice(0, 16).toUpperCase()}`
-            : this.info.active_profile === 'universal_hf'
+      runtimeManager.getMode() === 'demo'
+        ? 'ДЕМО · 0 МБ'
+        : runtimeManager.getMode() === 'browser_gguf'
+          ? 'WASM · .GGUF'
+          : runtimeManager.getMode() === 'openai_compat'
+            ? `${runtimeManager.getModeBadgeText().short.toUpperCase()} · GPU`
+            : this.info.active_profile === 'unloaded'
+              ? 'ВЫГРУЖЕНА'
+              : this.info.active_profile === 'inkling2'
+                ? 'INKLING2 · 3×12'
+                : this.info.active_profile === 'gguf'
+                  ? `GGUF · ${this.info.model_config.model_name.replace(/^DK NEURO ·\s*/i, '').replace(/\s*\([^)]*\)\s*$/, '').slice(0, 16).toUpperCase()}`
+                  : this.info.active_profile === 'universal_hf'
               ? this.info.model_config.model_name.replace(/^DK NEURO ·\s*/i, '').slice(0, 18).toUpperCase()
               : this.info.active_profile === 'qwen_moe'
                 ? (((this.info.model_config as unknown as Record<string, number>).n_raw_experts ?? 60) >= 100
@@ -4275,7 +4359,41 @@ export class AppUI {
         ? `${savedTurnsCount} ход.`
         : '0 МБ';
 
+    const rtModeLeft = runtimeManager.getMode();
+    const cloudCardHtml = !runtimeManager.hasFullBridge()
+      ? `
+        <div class="cloud-mode-card ${rtModeLeft === 'demo' ? 'is-demo' : 'is-conn'}">
+          <div class="cloud-mode-top">
+            <span>
+              ${
+                rtModeLeft === 'demo'
+                  ? '🎬 <strong>Веб-версия без весов (0 МБ)</strong>'
+                  : rtModeLeft === 'browser_gguf'
+                    ? '📂 <strong>Локальный .gguf в браузере (WASM)</strong>'
+                    : `⚡ <strong>${this.escapeHtml(runtimeManager.getModeBadgeText().full)}</strong>`
+              }
+            </span>
+          </div>
+          <div class="cloud-mode-desc">
+            ${
+              rtModeLeft === 'demo'
+                ? 'Сначала укажите вашу ОС и VRAM, чтобы не скачать неподходящую модель. Откройте <code>.gguf</code> (≤ 3.6 ГБ) или подключите Ollama / Local Bridge.'
+                : 'Токены и ответы реальные (строго с вашего ПК). Внутренние слои Attention/MoE аппроксимируются; для честных тензоров и Rust подключите Local Bridge.'
+            }
+          </div>
+          <div class="cloud-mode-btns">
+            <button type="button" class="vis-preset-btn" data-open-cm="hardware">💻 VRAM</button>
+            <button type="button" class="vis-preset-btn" data-open-cm="browser">📂 .gguf</button>
+            <button type="button" class="vis-preset-btn" data-open-cm="local">⚡ GPU</button>
+            <button type="button" class="vis-preset-btn" data-open-cm="addons">📦 Софт</button>
+            <button type="button" class="vis-preset-btn" data-open-cm="agent">🤖 Агенту</button>
+          </div>
+        </div>
+      `
+      : '';
+
     this.leftBodyEl.innerHTML = `
+      ${cloudCardHtml}
       <div class="ag-chat-shell">
         <div class="hud-label">
           <span>Чат (синхронно с 3D)</span>
@@ -4645,6 +4763,12 @@ export class AppUI {
       const lbl = document.getElementById('lbl-flayer');
       if (lbl) lbl.textContent = `Слой ${parseInt(rngFLayer.value, 10) + 1}`;
     });
+
+    this.leftBodyEl.querySelectorAll<HTMLButtonElement>('[data-open-cm]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        this.openConnectHub(btn.dataset.openCm as ConnectTab);
+      });
+    });
   }
 
   private setupSliderHoverCardEvents(): void {
@@ -4928,7 +5052,23 @@ export class AppUI {
             .join('')
         : `<p class="insp-text" style="font-size:11.5px;color:var(--text-dim);">Нажмите «С нуля», чтобы увидеть, как обратные потоки градиентов собирают смысл из случайного шума.</p>`;
 
+    const noBridgeTrainHtml = !runtimeManager.hasFullBridge()
+      ? `
+        <div class="cloud-mode-card is-demo" style="margin-bottom:10px;">
+          <div class="cloud-mode-top"><strong>⚠️ Требуется DK NEURO Local Bridge</strong></div>
+          <div class="cloud-mode-desc">
+            Живое обучение (PyTorch Forward + Backprop градиенты) не выполняется на Cloudflare. Запустите локальный сервер <code>127.0.0.1:8000</code> на вашем ПК и подключите его.
+          </div>
+          <div class="cloud-mode-btns">
+            <button type="button" class="vis-preset-btn" id="btn-train-open-bridge">🔌 Подключить Local Bridge</button>
+            <button type="button" class="vis-preset-btn" id="btn-train-open-agent">🤖 Инструкция агенту</button>
+          </div>
+        </div>
+      `
+      : '';
+
     this.leftBodyEl.innerHTML = `
+      ${noBridgeTrainHtml}
       <div class="hud-block">
         <div class="hud-label">
           <span>Живое обучение (PyTorch)</span>
@@ -4974,13 +5114,32 @@ export class AppUI {
 
     this.drawLossChart();
 
+    document.getElementById('btn-train-open-bridge')?.addEventListener('click', () => {
+      this.openConnectHub('local');
+    });
+    document.getElementById('btn-train-open-agent')?.addEventListener('click', () => {
+      this.openConnectHub('agent');
+    });
+
     document.getElementById('btn-train-scratch')?.addEventListener('click', () => {
+      if (!runtimeManager.hasFullBridge()) {
+        this.openConnectHub('local');
+        return;
+      }
       this.startLiveTraining(true, 300);
     });
     document.getElementById('btn-train-cont')?.addEventListener('click', () => {
+      if (!runtimeManager.hasFullBridge()) {
+        this.openConnectHub('local');
+        return;
+      }
       this.startLiveTraining(false, 120);
     });
     document.getElementById('btn-train-step1')?.addEventListener('click', async () => {
+      if (!runtimeManager.hasFullBridge()) {
+        this.openConnectHub('local');
+        return;
+      }
       const rec = await postSingleTrainStep();
       this.handleIncomingTrainStep(rec);
     });

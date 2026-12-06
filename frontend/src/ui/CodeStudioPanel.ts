@@ -2,6 +2,7 @@ import {
   createSandboxSession,
   deleteSandboxFile,
   listSandboxFiles,
+  resolveArtifactUrl,
   saveSandboxFile,
   stopSandboxRun,
   streamSandboxRun,
@@ -1013,9 +1014,9 @@ export class CodeStudioPanel {
 <script type="importmap">
 {
   "imports": {
-    "three": "${origin}/api/sandbox/vendor/three.module.js",
-    "three/addons/": "${origin}/api/sandbox/vendor/addons/",
-    "three/examples/jsm/": "${origin}/api/sandbox/vendor/addons/"
+    "three": "${origin}/vendor/three/three.module.js",
+    "three/addons/": "${origin}/vendor/three/addons/",
+    "three/examples/jsm/": "${origin}/vendor/three/addons/"
   }
 }
 </script>
@@ -1288,7 +1289,10 @@ export class CodeStudioPanel {
             durationMs = evt.duration_ms ?? 0;
             this.lastExitCode = exitCode;
             this.lastDurationMs = durationMs;
-            this.artifacts = evt.artifacts || [];
+            this.artifacts = (evt.artifacts || []).map((a) => ({
+              ...a,
+              url: resolveArtifactUrl(a.url),
+            }));
             this.consoleEntries.push({
               kind: 'sys',
               text: `\n${exitCode === 0 ? '✓' : '✕'} Завершено: код ${exitCode} · ${durationMs} мс${
