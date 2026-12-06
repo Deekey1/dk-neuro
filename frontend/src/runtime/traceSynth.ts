@@ -299,6 +299,27 @@ export function buildTokenStepTrace(opts: {
     fault: fault && fault.mode !== 'none' ? { mode: fault.mode, intensity: fault.intensity } : null,
   };
 
+  const makeSeqXRay = (prog: number, sSeed: number) =>
+    seqTokens.map((tok, ti) => {
+      const isLast = ti === seqLen - 1;
+      const nextDisp = isLast ? chosenDisp : (seqTokens[ti + 1]?.display || chosenDisp);
+      const earlyAlts = ['▁и', '▁в', '▁на', '▁это', '▁—', '▁для', '▁с', '▁ток'];
+      const disp =
+        prog >= 0.45 || pseudoRand(sSeed + ti * 17) < prog + 0.2
+          ? nextDisp
+          : earlyAlts[(sSeed + ti) % earlyAlts.length];
+      const baseP = isLast ? (candidates[0]?.raw_prob ?? 0.86) : (0.55 + pseudoRand(sSeed + ti * 23) * 0.38);
+      const prob = Math.max(0.06, Math.min(0.98, 0.09 + prog * baseP * 0.88 + (pseudoRand(sSeed + ti * 7) - 0.5) * 0.08));
+      return {
+        pos: tok.pos,
+        pred_id: isLast ? chosenId : (seqTokens[ti + 1]?.id || tok.id),
+        pred_display: disp,
+        pred_prob: Number(prob.toFixed(3)),
+        barcode: makeBarcode(sSeed + ti * 31, 8),
+        norm: Number((1.2 + prog * 2.4 + pseudoRand(sSeed + ti * 5) * 0.6).toFixed(2)),
+      };
+    });
+
   const layers: LayerTrace[] = [];
   const microStages: MicroStage[] = [
     {
@@ -310,7 +331,7 @@ export function buildTokenStepTrace(opts: {
       active_barcode: makeBarcode(seedBase + 5),
       logit_lens: {
         active_top: candidates.slice(0, 3).map((c) => ({ token_id: c.token_id, display: c.display, prob: Number((c.raw_prob * 0.25).toFixed(3)) })),
-        seq_tokens: [],
+        seq_tokens: makeSeqXRay(0.08, seedBase + 101),
       },
       fault: null,
     },
@@ -453,7 +474,7 @@ export function buildTokenStepTrace(opts: {
       title: `L${l + 1} Self-Attention`,
       tensor_stats: attnTrace.out_stats,
       active_barcode: makeBarcode(lSeed + 22),
-      logit_lens: { active_top: lensTop.slice(0, 3), seq_tokens: [] },
+      logit_lens: { active_top: lensTop.slice(0, 3), seq_tokens: makeSeqXRay(progress * 0.88, lSeed + 202) },
       attention: attnTrace,
       fault: attnTrace.fault,
     });
@@ -464,7 +485,7 @@ export function buildTokenStepTrace(opts: {
       title: `L${l + 1} ${config.is_moe ? 'MoE' : 'SwiGLU FFN'}`,
       tensor_stats: moeTrace.out_stats,
       active_barcode: makeBarcode(lSeed + 33),
-      logit_lens: { active_top: lensTop.slice(0, 3), seq_tokens: [] },
+      logit_lens: { active_top: lensTop.slice(0, 3), seq_tokens: makeSeqXRay(progress, lSeed + 303) },
       moe: moeTrace,
       refusal_cosine: refusalCos,
       fault: moeTrace.fault,
@@ -478,7 +499,7 @@ export function buildTokenStepTrace(opts: {
     title: 'LM Head & Sampling',
     tensor_stats: makeStats([config.vocab_size], seedBase + 999),
     active_barcode: makeBarcode(seedBase + 999),
-    logit_lens: { active_top: candidates.slice(0, 3).map((c) => ({ token_id: c.token_id, display: c.display, prob: c.prob })), seq_tokens: [] },
+    logit_lens: { active_top: candidates.slice(0, 3).map((c) => ({ token_id: c.token_id, display: c.display, prob: c.prob })), seq_tokens: makeSeqXRay(1.0, seedBase + 909) },
     sampling,
     fault: sampling.fault,
   });

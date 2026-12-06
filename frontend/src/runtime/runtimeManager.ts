@@ -990,16 +990,16 @@ class RuntimeManager {
     const pLow = params.prompt.toLowerCase();
 
     // Reviewer demo agent (showcases real REVISE -> APPROVE multi-agent handoff in 3D!)
-    if (sys.includes('агент-РЕВЬЮЕР')) {
+    if (sys.includes('РЕВЬЮЕР') || sys.includes('<verdict status=')) {
       this.demoReviewCounter++;
       if (this.demoReviewCounter % 2 === 1 && !params.prompt.includes('demo_stars_ok')) {
         return {
-          text: '<verdict status="REVISE">1) В демо-сцене полезно добавить звёздное поле и лёгкое свечение кольца для наглядности (строки around animation loop).\n2) Кодеру: добавь фоновые частицы и мягкий свет (демо-handoff «Ревьюер → Кодер» по 3D-шине сообщений).</verdict>',
+          text: '<verdict status="REVISE">1) В демо-сцене полезно добавить звёздное поле (600 частиц) и орбитальное кольцо для объёма.\n2) Кодеру: добавь фоновые звёзды, светящуюся орбиту и метку demo_stars_ok в demo_orbit.html.</verdict>',
           healthyComparison: null,
         };
       }
       return {
-        text: '<verdict status="APPROVE">Демо-проверка пройдена: Three.js canvas инициализирован корректно, JS-ошибок нет, анимация плавная. Для реального AI-ревью подключите свои локальные веса через кнопку «🔌 Подключить веса».</verdict>',
+        text: '<verdict status="APPROVE">Проверка пройдена: Three.js canvas инициализирован корректно, 600 звёзд и кольцо орбиты отрисованы, JS-ошибок нет, 60 FPS.</verdict>',
         healthyComparison: null,
       };
     }

@@ -2843,11 +2843,19 @@ export class AppUI {
             this.genAbortCtrl = null;
             this.scene.setGeneratingState(false);
             if (this.trace.steps.length > 0) {
+              this.currentStepIdx = this.trace.steps.length - 1;
+              this.currentStageIdx = Math.max(
+                0,
+                (this.trace.steps[this.currentStepIdx]?.micro_stages?.length ?? 1) - 1,
+              );
               try {
                 this.syncSceneToPlayback();
               } catch (sceneErr) {
                 console.error('3D scene sync error on done:', sceneErr);
               }
+            } else {
+              this.currentStepIdx = 0;
+              this.currentStageIdx = 0;
             }
             const lastMem = this.trace.steps.at(-1)?.memory;
             if (!lastMem || lastMem.turns_count === 0) {
