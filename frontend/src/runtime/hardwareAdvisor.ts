@@ -1,3 +1,5 @@
+import { isEn } from '../i18n/i18n';
+
 export type UserSystemType =
   | 'apple_silicon'
   | 'nvidia_cuda'
@@ -638,6 +640,92 @@ export function buildPersonalizedAgentPrompt(
 ): string {
   const { bestLocal, bestBrowser } = pickRecommendedModels(profile);
   const osTxt = profile.os === 'macos' ? 'macOS' : profile.os === 'windows' ? 'Windows' : 'Linux';
+  const totalBestGb = (bestLocal.downloadGb + bestLocal.mmprojGb).toFixed(1);
+
+  if (isEn()) {
+    const sysLabelEn =
+      profile.systemType === 'apple_silicon'
+        ? 'Apple Silicon (Mac Unified RAM · Metal)'
+        : profile.systemType === 'nvidia_cuda'
+          ? 'NVIDIA GPU (CUDA)'
+          : profile.systemType === 'amd_gpu'
+            ? 'AMD GPU (ROCm / Vulkan)'
+            : 'CPU only (no discrete GPU)';
+    const memEn =
+      profile.systemType === 'apple_silicon'
+        ? `${profile.vramGb} GB Unified RAM (Metal)`
+        : profile.systemType === 'cpu_only'
+          ? `CPU only, ${profile.ramGb} GB RAM`
+          : `${profile.vramGb} GB VRAM + ${profile.ramGb} GB RAM (${sysLabelEn})`;
+
+    const headerEn = [
+      `Help me connect local LLM weights to the DK NEURO web app (${SITE_PUBLIC_URL}).`,
+      `Full AI-agent specification is also available at: ${SITE_PUBLIC_URL}/agent-guide.md`,
+      '',
+      'My system profile (re-verify with real commands before downloading anything!):',
+      `- OS: ${osTxt}`,
+      `- Type & Memory: ${memEn}`,
+      `- Free disk space (est.): ~${profile.diskFreeGb} GB`,
+      `- Recommended local model: ${bestLocal.name} (~${totalBestGb} GB, ollama: ${bestLocal.ollamaTag})`,
+      `- Zero-install browser alternative (WASM .gguf): ${bestBrowser.name} (~${bestBrowser.downloadGb.toFixed(2)} GB)`,
+      '',
+      'MANDATORY RULES:',
+      '1. Before downloading any weights, check actual VRAM/RAM and free disk space (sysctl / nvidia-smi / rocm-smi / df -h).',
+      '2. ALWAYS state the exact download size in GB upfront and wait for my explicit confirmation before pulling.',
+      '3. Never download a model that does not fit safely into my memory.',
+      '',
+    ];
+
+    if (scenario === 'ollama') {
+      const installCmd =
+        profile.os === 'macos'
+          ? 'brew install ollama && launchctl setenv OLLAMA_ORIGINS "https://dkneuro.agentsboard.net,http://localhost:*,http://127.0.0.1:*" && ollama serve'
+          : profile.os === 'windows'
+            ? 'winget install Ollama.Ollama  (then setx OLLAMA_ORIGINS "https://dkneuro.agentsboard.net,*" and restart Ollama)'
+            : 'curl -fsSL https://ollama.com/install.sh | sh && OLLAMA_ORIGINS="https://dkneuro.agentsboard.net,*" ollama serve';
+      return [
+        ...headerEn,
+        'TASK: Install and start Ollama with CORS allowed for https://dkneuro.agentsboard.net:',
+        `- Example command for ${osTxt}: ${installCmd}`,
+        `- After I confirm the download size (~${totalBestGb} GB), run: ollama pull ${bestLocal.ollamaTag}`,
+        '- Verify http://127.0.0.1:11434/v1/models responds and tell me which model to select in DK NEURO → "🔌 Connect Weights" → "⚡ Local GPU" → Ollama.',
+      ].join('\n');
+    }
+
+    if (scenario === 'bridge') {
+      const llamaFlag =
+        profile.systemType === 'apple_silicon'
+          ? 'CMAKE_ARGS="-DGGML_METAL=on"'
+          : profile.systemType === 'nvidia_cuda'
+            ? 'CMAKE_ARGS="-DGGML_CUDA=on"'
+            : profile.systemType === 'amd_gpu'
+              ? 'CMAKE_ARGS="-DGGML_VULKAN=on"'
+              : '';
+      return [
+        ...headerEn,
+        'TASK: Start the full DK NEURO Local Bridge (FastAPI on http://127.0.0.1:8000) for 100% features (Vision mmproj, exact activations, Fault Lab, Open Training, Python/Node/Rust sandboxes):',
+        '1. Check Python 3.11+, git, Node.js (optional for JS), and rustc (optional for Rust sandbox).',
+        `2. Install backend dependencies (including ${llamaFlag ? `${llamaFlag} ` : ''}pip install llama-cpp-python fastapi uvicorn torch numpy matplotlib pillow).`,
+        '3. Confirm server.py sends CORS + Access-Control-Allow-Private-Network: true (so https://dkneuro.agentsboard.net can reach http://127.0.0.1:8000).',
+        '4. Run uvicorn server:app --app-dir backend --host 127.0.0.1 --port 8000 and verify GET http://127.0.0.1:8000/api/health.',
+        '5. Remind me to click DK NEURO → "🔌 Connect Weights" → "⚡ Local GPU" → "DK NEURO Local Bridge".',
+      ].join('\n');
+    }
+
+    return [
+      ...headerEn,
+      'TASK: Operate DK NEURO programmatically as an external AI agent (via REST API or XML tool protocol):',
+      `1. Read the protocol docs: ${SITE_PUBLIC_URL}/agent-guide.md`,
+      '2. If my DK NEURO Local Bridge is running (http://127.0.0.1:8000):',
+      '   - GET /api/health — bridge status check',
+      '   - GET /api/info — active model, config, and knowledge base',
+      '   - POST /api/generate_stream — NDJSON stream with 3D trace (supports compact_trace: true, history, images, fault)',
+      '   - POST /api/sandbox/session, PUT /api/sandbox/{id}/file, POST /api/sandbox/{id}/run — isolated Python/Web/Node/Rust sandbox',
+      '3. For "Coder + Reviewer" coding mode, use clean XML tags: <read_file path="..." start_line="1" end_line="120" />, <search_in_file path="..." query="..." />, <list_files />, <edit_file path="..." start_line=".." end_line="..">...</edit_file>, <create_file path="...">...</create_file>, <run_and_inspect />, <verdict status="APPROVE|REVISE">...</verdict>.',
+      '4. Ask me which task to start with.',
+    ].join('\n');
+  }
+
   const memTxt =
     profile.systemType === 'apple_silicon'
       ? `${profile.vramGb} ГБ Unified RAM (Metal)`

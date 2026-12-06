@@ -30,3 +30,6 @@ frontend/.wrangler/
 .DS_Store
 *.log
 *.tar.gz
+
+# Large master promo video (attached to GitHub Releases; web-optimized MP4 lives in frontend/public/media/)
+promo/*.mp4

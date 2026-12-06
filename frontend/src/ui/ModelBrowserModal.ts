@@ -1,3 +1,4 @@
+import { tr } from '../i18n/i18n';
 import {
   cancelModelDownload,
   deleteInstalledModel,
@@ -920,7 +921,15 @@ export class ModelBrowserModal {
     });
 
     document.getElementById('mb-act-delete')?.addEventListener('click', async () => {
-      if (!window.confirm(`Удалить веса «${m.name}» (${(m.disk_used_gb || m.disk_gb).toFixed(1)} ГБ)?`)) {
+      const szGb = (m.disk_used_gb || m.disk_gb).toFixed(1);
+      if (
+        !window.confirm(
+          tr(
+            `Удалить веса «${m.name}» (${szGb} ГБ)?`,
+            `Delete weights "${m.name}" (${szGb} GB)?`,
+          ),
+        )
+      ) {
         return;
       }
       const res = await deleteInstalledModel(m.id);

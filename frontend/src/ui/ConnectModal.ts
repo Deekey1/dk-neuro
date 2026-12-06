@@ -1,3 +1,4 @@
+import { onLangChange } from '../i18n/i18n';
 import {
   BROWSER_WASM_MAX_GB,
   BROWSER_WASM_SAFE_GB,
@@ -116,6 +117,10 @@ export class ConnectModal {
         this.caps.storageFreeGbHint = gb;
         if (this.isOpen) this.render();
       }
+    });
+
+    onLangChange(() => {
+      if (this.isOpen) this.render();
     });
   }
 

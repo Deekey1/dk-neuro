@@ -1,3 +1,5 @@
+import { isEn } from './i18n/i18n';
+import { KNOWLEDGE_EN } from './i18n/knowledgeEn';
 import { runtimeManager } from './runtime/runtimeManager';
 import {
   createVirtualSandboxSession,
@@ -40,7 +42,18 @@ export async function fetchModelInfo(): Promise<ModelInfoResponse> {
   }
   const res = await fetch(apiUrl('/api/info'));
   if (!res.ok) throw new Error(`API error: ${res.status}`);
-  return res.json();
+  const data = (await res.json()) as ModelInfoResponse;
+  if (isEn()) {
+    return {
+      ...data,
+      suggested_prompts: KNOWLEDGE_EN.suggested_prompts,
+      knowledge: {
+        components: { ...data.knowledge?.components, ...KNOWLEDGE_EN.components },
+        faults: { ...data.knowledge?.faults, ...KNOWLEDGE_EN.faults },
+      },
+    };
+  }
+  return data;
 }
 
 export async function streamGenerateTrace(

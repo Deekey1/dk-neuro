@@ -1,3 +1,4 @@
+import { tr } from '../i18n/i18n';
 import {
   createSandboxSession,
   deleteSandboxFile,
@@ -1773,7 +1774,7 @@ export class CodeStudioPanel {
     document.getElementById('cs-btn-newfile')?.addEventListener('click', async () => {
       if (!this.sessionId) return;
       const defaultName = this.runtime === 'python' ? 'utils.py' : this.runtime === 'rust' ? 'lib.rs' : 'script.js';
-      const name = window.prompt('Имя нового файла в песочнице:', defaultName)?.trim();
+      const name = window.prompt(tr('Имя нового файла в песочнице:', 'New sandbox file name:'), defaultName)?.trim();
       if (!name) return;
       await this.saveCurrentFile();
       await saveSandboxFile(this.sessionId, name, '');

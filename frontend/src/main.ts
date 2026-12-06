@@ -1,6 +1,9 @@
 import './style.css';
+import { installDomI18nObserver } from './i18n/i18n';
 import { runtimeManager } from './runtime/runtimeManager';
 import { AppUI } from './ui/AppUI';
+
+installDomI18nObserver();
 
 const root = document.getElementById('app');
 if (root) {

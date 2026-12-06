@@ -10,8 +10,19 @@ import {
   streamGenerateTrace,
   TrainSocket,
 } from '../api';
+import {
+  EN_CODE_PROMPTS,
+  getLang,
+  isEn,
+  onLangChange,
+  refreshDomTranslation,
+  setLang,
+  tr,
+} from '../i18n/i18n';
+import { KNOWLEDGE_EN } from '../i18n/knowledgeEn';
 import { runtimeManager } from '../runtime/runtimeManager';
 import { getThermalHex, NeuroScene } from '../scene/NeuroScene';
+import { AboutModal, type AboutTab } from './AboutModal';
 import { CodeStudioPanel, type PatchHunk } from './CodeStudioPanel';
 import { ConnectModal, type ConnectTab } from './ConnectModal';
 import { ModelBrowserModal } from './ModelBrowserModal';
@@ -176,6 +187,9 @@ export class AppUI {
   private isSwitchingModel = false;
   private modelBrowser!: ModelBrowserModal;
   private connectModal!: ConnectModal;
+  private aboutModal!: AboutModal;
+  private ruKnowledgeCache: ModelInfoResponse['knowledge'] | null = null;
+  private ruSuggestedCache: ModelInfoResponse['suggested_prompts'] | null = null;
   private libraryCache: ModelsLibraryResponse | null = null;
   private visConfig: SceneVisibilityConfig = {
     promptAnswer: true,
@@ -482,7 +496,49 @@ export class AppUI {
       },
     });
 
+    this.aboutModal = new AboutModal();
+
+    onLangChange(() => {
+      if (this.info) {
+        if (isEn()) {
+          this.info = {
+            ...this.info,
+            suggested_prompts: KNOWLEDGE_EN.suggested_prompts,
+            knowledge: {
+              components: { ...this.info.knowledge?.components, ...KNOWLEDGE_EN.components },
+              faults: { ...this.info.knowledge?.faults, ...KNOWLEDGE_EN.faults },
+            },
+          };
+        } else if (this.ruKnowledgeCache) {
+          this.info = {
+            ...this.info,
+            suggested_prompts: this.ruSuggestedCache || this.info.suggested_prompts,
+            knowledge: this.ruKnowledgeCache,
+          };
+        } else {
+          void fetchModelInfo().then((fresh) => {
+            this.ruKnowledgeCache = fresh.knowledge;
+            this.ruSuggestedCache = fresh.suggested_prompts;
+            if (!isEn()) {
+              this.info = fresh;
+              this.renderLeftPanel();
+              this.renderInspector();
+            }
+          }).catch(() => {});
+        }
+      }
+      this.renderTopBar();
+      this.renderLeftPanel();
+      this.renderInspector();
+      this.renderBottomDock();
+      refreshDomTranslation();
+    });
+
     this.info = await fetchModelInfo();
+    if (!isEn()) {
+      this.ruKnowledgeCache = this.info.knowledge;
+      this.ruSuggestedCache = this.info.suggested_prompts;
+    }
     this.lossHistory = this.info.loss_history.map((h) => ({
       step: h.step,
       ce_loss: h.ce_loss,
@@ -515,6 +571,10 @@ export class AppUI {
 
     this.startContinuousPlaybackLoop();
     this.startModelDownloadWatcher();
+  }
+
+  public openAboutModal(tab: AboutTab = 'features'): void {
+    this.aboutModal?.open(tab);
   }
 
   private async reloadAfterConnectionChange(): Promise<void> {
@@ -1581,7 +1641,7 @@ export class AppUI {
       '3) Если в разделе «КОД НА ПРОВЕРКУ» уже виден весь файл — НЕ вызывай <read_file>, сразу выноси <verdict>. Если длинный файл обрезан — вызови ТОЛЬКО <read_file ... /> без <verdict> и дождись ответа.',
       '4) Когда готов вынести вердикт — верни СТРОГО один из двух тегов (без лишней воды):',
       '   - Если всё работает, визуально корректно и соответствует задаче:',
-      '     <verdict status="APPROVE">Краткое подтверждение (1–2 предложения по-русски).</verdict>',
+      `     <verdict status="APPROVE">${tr('Краткое подтверждение (1–2 предложения по-русски).', 'Brief confirmation (1–2 sentences in English).')}</verdict>`,
       '   - Если есть реальный баг, невыполненное требование, пустой экран или сломанный UI:',
       '     <verdict status="REVISE">1) Конкретный дефект и где он в коде\n2) Что именно Кодер должен исправить</verdict>',
       '',
@@ -1847,7 +1907,7 @@ export class AppUI {
       '- При правке существующего файла: если нужных строк нет целиком в обзоре ниже — СНАЧАЛА вызови read_file или search_in_file (и больше ничего, жди результата инструмента), затем внеси точечную правку через <edit_file>.',
       '- Не пиши длинные рассуждения вслух («пользователь просит... мне нужно...») и не цитируй ошибки в ``` — сразу вызывай инструмент или вноси правку.',
       '- При создании НОВОЙ программы используй <create_file path="..."> — после завершения песочница сама запустит код и проверит превью.',
-      '- После успешного выполнения дай краткий итог пользователю (1–3 предложения по-русски).',
+      `- ${tr('После успешного выполнения дай краткий итог пользователю (1–3 предложения по-русски).', 'After successful execution, give the user a concise summary (1–3 sentences in English).')}`,
       '',
       workspaceOverview,
     ];
@@ -3310,6 +3370,18 @@ export class AppUI {
           Logit Lens
         </button>
         <button class="top-action-btn" id="btn-reset-cam">Камера</button>
+        <button
+          class="top-action-btn about-top-btn"
+          id="btn-open-about"
+          data-no-i18n="true"
+          title="${tr('О программе, видео-презентация, лицензия MIT и соглашение', 'About, promo video, MIT license & terms')}"
+        >
+          ⓘ ${tr('О программе', 'About')}
+        </button>
+        <div class="lang-switch" data-no-i18n="true" role="group" aria-label="Interface language" title="${tr('Язык интерфейса (RU / EN)', 'Interface language (RU / EN)')}">
+          <button type="button" class="lang-btn ${getLang() === 'ru' ? 'active' : ''}" data-set-lang="ru">RU</button>
+          <button type="button" class="lang-btn ${getLang() === 'en' ? 'active' : ''}" data-set-lang="en">EN</button>
+        </div>
       </div>
     `;
 
@@ -3443,6 +3515,21 @@ export class AppUI {
     document.getElementById('btn-open-connect-hub')?.addEventListener('click', (e) => {
       e.stopPropagation();
       this.openConnectHub();
+    });
+
+    document.getElementById('btn-open-about')?.addEventListener('click', (e) => {
+      e.stopPropagation();
+      this.showModelMenu = false;
+      this.showVisMenu = false;
+      this.openAboutModal('features');
+    });
+
+    this.topBarEl.querySelectorAll<HTMLButtonElement>('[data-set-lang]').forEach((btn) => {
+      btn.addEventListener('click', (e) => {
+        e.stopPropagation();
+        const next = btn.dataset.setLang;
+        if (next === 'ru' || next === 'en') setLang(next);
+      });
     });
 
     document.getElementById('btn-open-model-browser')?.addEventListener('click', (e) => {
@@ -4180,7 +4267,7 @@ export class AppUI {
             ${curRt.prompts
               .map(
                 ([lbl, p]) =>
-                  `<button class="vis-preset-btn" data-code-prompt="${this.escapeAttr(p)}">${this.escapeHtml(lbl)}</button>`,
+                  `<button class="vis-preset-btn" data-code-prompt="${this.escapeAttr(isEn() ? EN_CODE_PROMPTS[lbl] || p : p)}">${this.escapeHtml(lbl)}</button>`,
               )
               .join('')}
           </div>
@@ -4728,9 +4815,17 @@ export class AppUI {
       this.scene.renderStaticRagPillar(this.ragContextText);
     });
     document.getElementById('btn-sample-rag')?.addEventListener('click', () => {
-      this.ragContextText = SAMPLE_RAG_DOC;
-      this.promptText = SAMPLE_RAG_PROMPT;
-      this.scene.setPromptInputText(SAMPLE_RAG_PROMPT, true);
+      const doc = tr(
+        SAMPLE_RAG_DOC,
+        'On planet Kepler-99, the capital city is Crystallis and a local day lasts exactly 47 hours. Its primary energy source is singing quartz crystals.',
+      );
+      const q = tr(
+        SAMPLE_RAG_PROMPT,
+        'What is the capital of planet Kepler-99 and how long is a day there?',
+      );
+      this.ragContextText = doc;
+      this.promptText = q;
+      this.scene.setPromptInputText(q, true);
       this.scene.renderStaticRagPillar(this.ragContextText);
       this.inspected = { kind: 'rag', label: 'Внешний документ RAG (Тест-факт загружен)' };
       this.userPinnedInspector = true;

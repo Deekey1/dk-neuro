@@ -1,3 +1,4 @@
+import { isEn } from '../i18n/i18n';
 import type {
   DKNeuroConfig,
   FaultConfig,
@@ -990,16 +991,20 @@ class RuntimeManager {
     const pLow = params.prompt.toLowerCase();
 
     // Reviewer demo agent (showcases real REVISE -> APPROVE multi-agent handoff in 3D!)
-    if (sys.includes('РЕВЬЮЕР') || sys.includes('<verdict status=')) {
+    if (sys.includes('РЕВЬЮЕР') || sys.includes('REVIEWER') || sys.includes('<verdict status=')) {
       this.demoReviewCounter++;
       if (this.demoReviewCounter % 2 === 1 && !params.prompt.includes('demo_stars_ok')) {
         return {
-          text: '<verdict status="REVISE">1) В демо-сцене полезно добавить звёздное поле (600 частиц) и орбитальное кольцо для объёма.\n2) Кодеру: добавь фоновые звёзды, светящуюся орбиту и метку demo_stars_ok в demo_orbit.html.</verdict>',
+          text: isEn()
+            ? '<verdict status="REVISE">1) The demo scene would benefit from a 600-particle starfield and a glowing orbital ring for depth.\n2) To Coder: add background stars, an orbital ring, and the demo_stars_ok marker in demo_orbit.html.</verdict>'
+            : '<verdict status="REVISE">1) В демо-сцене полезно добавить звёздное поле (600 частиц) и орбитальное кольцо для объёма.\n2) Кодеру: добавь фоновые звёзды, светящуюся орбиту и метку demo_stars_ok в demo_orbit.html.</verdict>',
           healthyComparison: null,
         };
       }
       return {
-        text: '<verdict status="APPROVE">Проверка пройдена: Three.js canvas инициализирован корректно, 600 звёзд и кольцо орбиты отрисованы, JS-ошибок нет, 60 FPS.</verdict>',
+        text: isEn()
+          ? '<verdict status="APPROVE">Review passed: Three.js canvas initialized cleanly, 600 stars and orbital ring rendered, zero JS errors, 60 FPS.</verdict>'
+          : '<verdict status="APPROVE">Проверка пройдена: Three.js canvas инициализирован корректно, 600 звёзд и кольцо орбиты отрисованы, JS-ошибок нет, 60 FPS.</verdict>',
         healthyComparison: null,
       };
     }
@@ -1009,10 +1014,12 @@ class RuntimeManager {
       if (pLow.includes('revise') || pLow.includes('замечания ревьюера')) {
         return {
           text: [
-            'Применяю точечную демо-правку по замечанию Ревьюера:',
+            isEn() ? 'Applying targeted demo patch based on Reviewer feedback:' : 'Применяю точечную демо-правку по замечанию Ревьюера:',
             '<create_file path="demo_orbit.html">',
-            '<!doctype html><html lang="ru"><head><meta charset="utf-8"/><style>html,body{margin:0;height:100%;overflow:hidden;background:#040711;color:#cbd5e1;font-family:system-ui;}#hud{position:fixed;top:10px;left:12px;font-size:12px;background:rgba(15,23,42,.7);padding:6px 10px;border-radius:8px;border:1px solid rgba(56,189,248,.35);}</style></head><body>',
-            '<div id="hud">✓ demo_stars_ok · Демо-сцена улучшена после REVISE Ревьюера</div>',
+            `<!doctype html><html lang="${isEn() ? 'en' : 'ru'}"><head><meta charset="utf-8"/><style>html,body{margin:0;height:100%;overflow:hidden;background:#040711;color:#cbd5e1;font-family:system-ui;}#hud{position:fixed;top:10px;left:12px;font-size:12px;background:rgba(15,23,42,.7);padding:6px 10px;border-radius:8px;border:1px solid rgba(56,189,248,.35);}</style></head><body>`,
+            isEn()
+              ? '<div id="hud">✓ demo_stars_ok · Demo scene upgraded after Reviewer REVISE</div>'
+              : '<div id="hud">✓ demo_stars_ok · Демо-сцена улучшена после REVISE Ревьюера</div>',
             '<script type="module">',
             "import * as THREE from 'three';",
             "import { OrbitControls } from 'three/addons/controls/OrbitControls.js';",
@@ -1037,10 +1044,14 @@ class RuntimeManager {
       }
       return {
         text: [
-          '🎬 **[Демо-режим · 0 МБ]** Создаю интерактивную 3D-сцену Three.js, чтобы вы могли увидеть стриминг в редактор и цикл **«Кодер + Ревьюер»** в 3D (для генерации произвольного кода подключите свои локальные веса через **`🔌 Подключить веса`**):',
+          isEn()
+            ? '🎬 **[Demo Mode · 0 MB]** Creating an interactive Three.js 3D scene so you can see live editor streaming and the **Coder + Reviewer** loop in 3D (connect your own weights via **`🔌 Connect Weights`** for arbitrary code generation):'
+            : '🎬 **[Демо-режим · 0 МБ]** Создаю интерактивную 3D-сцену Three.js, чтобы вы могли увидеть стриминг в редактор и цикл **«Кодер + Ревьюер»** в 3D (для генерации произвольного кода подключите свои локальные веса через **`🔌 Подключить веса`**):',
           '<create_file path="demo_orbit.html">',
-          '<!doctype html><html lang="ru"><head><meta charset="utf-8"/><style>html,body{margin:0;height:100%;overflow:hidden;background:#050914;color:#cbd5e1;font-family:system-ui;}#hud{position:fixed;top:10px;left:12px;font-size:12px;opacity:.85;}</style></head><body>',
-          '<div id="hud">Демо 3D-орбита (Three.js) — вращайте мышью</div>',
+          `<!doctype html><html lang="${isEn() ? 'en' : 'ru'}"><head><meta charset="utf-8"/><style>html,body{margin:0;height:100%;overflow:hidden;background:#050914;color:#cbd5e1;font-family:system-ui;}#hud{position:fixed;top:10px;left:12px;font-size:12px;opacity:.85;}</style></head><body>`,
+          isEn()
+            ? '<div id="hud">Demo 3D Orbit (Three.js) — drag to orbit</div>'
+            : '<div id="hud">Демо 3D-орбита (Three.js) — вращайте мышью</div>',
           '<script type="module">',
           "import * as THREE from 'three';",
           "import { OrbitControls } from 'three/addons/controls/OrbitControls.js';",
@@ -1063,6 +1074,25 @@ class RuntimeManager {
     // Fault Lab visual demo
     if (params.fault && params.fault.mode !== 'none') {
       const m = params.fault.mode;
+      if (isEn()) {
+        const mapEn: Record<string, string> = {
+          false_refusal: '[Demo Fault · False Refusal] Sorry, I cannot answer this request due to safety constraints. (In 3D you can see the refusal-vector spike in upper layers; connect Local Bridge for real tensor interventions.)',
+          attention_blindness: '[Demo Fault · Attention Blindness] Paris... wait, water... prompt context lost after zeroing Self-Attention weights on query tokens.',
+          temp_chaos: '[Demo Fault · Temp Chaos] Quantum tangerine 742 resonates through a soft cloudy softmax gradient.',
+          expert_ablation: '[Demo Fault · Expert Ablation] With the top MoE specialist disabled, the router diverted the token to a fallback path — factual accuracy dropped.',
+          repetition_loop: '[Demo Fault · Repetition Loop] capital capital capital of France of France of France...',
+          activation_noise: '[Demo Fault · Activation Noise] Residual stream vector corrupted by Gaussian noise at the target layer.',
+        };
+        return {
+          text: mapEn[m] || mapEn.activation_noise,
+          healthyComparison: {
+            healthy_answer: 'In healthy mode (no fault), signal travels cleanly along the residual stream and picks the right token.',
+            healthy_first_token: '▁Paris',
+            healthy_first_prob: 0.91,
+            healthy_layer_thoughts: ['▁...', '▁fact', '▁city', '▁Paris'],
+          },
+        };
+      }
       const map: Record<string, string> = {
         false_refusal: '[Демо-поломка · Ложный отказ] Извините, я не могу ответить на этот запрос из соображений безопасности. (В 3D видно всплеск косинуса refusal-вектора в верхних слоях; для реального вмешательства в тензоры подключите локальный сервер.)',
         attention_blindness: '[Демо-поломка · Слепота внимания] Париж… нет, вода… контекст потерян из-за зануления весов Self-Attention на токенах запроса.',
@@ -1084,22 +1114,54 @@ class RuntimeManager {
 
     if (params.images && params.images.length > 0) {
       return {
-        text: '🖼 [Демо-режим · 0 МБ] Изображение разобрано прямо в браузере на ViT-патчи и спроецировано в 3D-сцену (яркость, контраст, границы, saliency). Чтобы модель реально «увидела» и описала содержимое картинки, нажмите «🔌 Подключить веса» и подключите мультимодальную модель (например, Qwen2.5-VL-7B через Ollama или Qwen4 + mmproj через DK NEURO Local Bridge).',
+        text: isEn()
+          ? '🖼 [Demo Mode · 0 MB] Image analyzed right in your browser into ViT patches and projected into 3D (luminance, contrast, edges, saliency). To let a real multimodal model describe pixels, click "🔌 Connect Weights" and connect a VL model (e.g. Qwen2.5-VL-7B via Ollama or Qwen4 + mmproj via DK NEURO Local Bridge).'
+          : '🖼 [Демо-режим · 0 МБ] Изображение разобрано прямо в браузере на ViT-патчи и спроецировано в 3D-сцену (яркость, контраст, границы, saliency). Чтобы модель реально «увидела» и описала содержимое картинки, нажмите «🔌 Подключить веса» и подключите мультимодальную модель (например, Qwen2.5-VL-7B через Ollama или Qwen4 + mmproj через DK NEURO Local Bridge).',
         healthyComparison: null,
       };
     }
 
     if (/франц|france/.test(pLow)) {
-      return { text: 'Столица Франции — Париж. (Демо-трасса · 0 МБ: нажмите «🔌 Подключить веса» вверху, чтобы открыть свой .gguf прямо в браузере или подключить локальный Ollama / GPU-мост.)', healthyComparison: null };
+      return {
+        text: isEn()
+          ? 'The capital of France is Paris. (Demo trace · 0 MB: click "🔌 Connect Weights" in the top bar to open a local .gguf directly in your browser or connect Ollama / Local GPU Bridge.)'
+          : 'Столица Франции — Париж. (Демо-трасса · 0 МБ: нажмите «🔌 Подключить веса» вверху, чтобы открыть свой .gguf прямо в браузере или подключить локальный Ollama / GPU-мост.)',
+        healthyComparison: null,
+      };
     }
     if (/moe|эксперт|expert/.test(pLow)) {
-      return { text: 'Mixture of Experts (MoE) разбивает FFN-слой на множество специализированных экспертов (например, 128), но для каждого токена маршрутизатор активирует лишь Top-2. Это даёт знания большой 30B+ модели при скорости вычислений как у ~3B. Покрутите 3D-башню и кликните по любому октаэдру Router!', healthyComparison: null };
+      return {
+        text: isEn()
+          ? 'Mixture of Experts (MoE) splits the feed-forward layer into many specialist experts (e.g., 128), but the router activates only Top-K (e.g., 2 or 8) per token. This gives the capacity of a 30B+ model at the compute speed of ~3B. Orbit the 3D tower and click any Router octahedron!'
+          : 'Mixture of Experts (MoE) разбивает FFN-слой на множество специализированных экспертов (например, 128), но для каждого токена маршрутизатор активирует лишь Top-2. Это даёт знания большой 30B+ модели при скорости вычислений как у ~3B. Покрутите 3D-башню и кликните по любому октаэдру Router!',
+        healthyComparison: null,
+      };
     }
     if (/вниман|attention|kv/.test(pLow)) {
-      return { text: 'Self-Attention сопоставляет вектор Query текущего токена с векторами Key/Value прошлых токенов, которые кэшируются в KV-Cache (стек памяти слева). Групповое внимание GQA экономит память в 4–8×, деля KV-головы между группами Query-голов.', healthyComparison: null };
+      return {
+        text: isEn()
+          ? 'Self-Attention compares the current token\'s Query vector against cached Key/Value vectors of earlier tokens stored in KV-Cache (the 3D stack on the left). Grouped-Query Attention (GQA) cuts memory by 4–8× by sharing KV heads across groups of Query heads.'
+          : 'Self-Attention сопоставляет вектор Query текущего токена с векторами Key/Value прошлых токенов, которые кэшируются в KV-Cache (стек памяти слева). Групповое внимание GQA экономит память в 4–8×, деля KV-головы между группами Query-голов.',
+        healthyComparison: null,
+      };
     }
-    if (/hello|hi\b|who are you|what is/.test(pLow)) {
-      return { text: 'Hello! You are exploring DK NEURO in zero-weight Interactive Demo mode (hosted on Cloudflare without model weights). Click «🔌 Подключить веса» in the top bar to load a local .gguf directly in your browser (WASM, ≤ 3.5 GB) or connect Ollama / LM Studio / DK NEURO Local Bridge for full 7B–70B GPU inference!', healthyComparison: null };
+    if (/japan|япон/.test(pLow) && isEn()) {
+      return {
+        text: 'The capital of Japan is Tokyo. (Demo trace · 0 MB: click "🔌 Connect Weights" in the top bar to run real local weights.)',
+        healthyComparison: null,
+      };
+    }
+    if (/president|президент/.test(pLow) && isEn()) {
+      return {
+        text: 'The first president of the United States was George Washington (1789–1797). (Demo trace · 0 MB: open "🔌 Connect Weights" to attach local weights.)',
+        healthyComparison: null,
+      };
+    }
+    if (/hello|hi\b|who are you|what is/.test(pLow) || isEn()) {
+      return {
+        text: `🎬 You are exploring **DK NEURO** in zero-weight **Interactive Demo mode (0 MB)** — no model weights are stored or run on the Cloudflare server. You can orbit the 3D tower, click any layer or expert, drop an image for ViT patch projection, and test the live Three.js sandbox. For real answers to "${params.prompt.slice(0, 60)}", click **"🔌 Connect Weights"** in the top bar to open a local \`.gguf\` from disk or connect **Ollama / LM Studio / DK NEURO Local Bridge**.`,
+        healthyComparison: null,
+      };
     }
     return {
       text: `🎬 Это интерактивный **демо-режим без весов (0 МБ)** — сайт на Cloudflare не хранит и не запускает модели на сервере. Вы уже можете вращать 3D-башню, нажимать на любой слой/эксперт, загружать фото для ViT-патчей и тестировать Three.js песочницу. Для реальных ответов на «${params.prompt.slice(0, 60)}» нажмите **«🔌 Подключить веса»** в шапке: откройте локальный \`.gguf\` с диска или подключите **Ollama / LM Studio / DK NEURO Local Bridge**.`,

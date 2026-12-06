@@ -1,4 +1,6 @@
 import knowledgeRaw from '../data/knowledgeFallback.json';
+import { isEn, tr } from '../i18n/i18n';
+import { KNOWLEDGE_EN } from '../i18n/knowledgeEn';
 import type {
   CandidateToken,
   ComponentKnowledgeItem,
@@ -32,7 +34,7 @@ const FALLBACK_KNOWLEDGE = knowledgeRaw as unknown as {
 };
 
 export function getFallbackKnowledge() {
-  return FALLBACK_KNOWLEDGE;
+  return isEn() ? KNOWLEDGE_EN : FALLBACK_KNOWLEDGE;
 }
 
 function hashStr(s: string): number {
@@ -223,7 +225,9 @@ export function buildTokenStepTrace(opts: {
   const sepPos = seqTokens.find((t) => t.display === '<sep>')?.pos ?? null;
 
   const chosenDisp = chosenText.replace(/\n/g, '↵').replace(/^ /, '▁') || '▁';
-  const fallbackAlts = ['▁и', '▁в', '▁это', '▁для', '▁на', ',', '.', '▁—', '▁код', '▁модель', '▁данные', '▁с'];
+  const fallbackAlts = isEn()
+    ? ['▁the', '▁is', '▁of', '▁for', '▁in', ',', '.', '▁—', '▁code', '▁model', '▁data', '▁and']
+    : ['▁и', '▁в', '▁это', '▁для', '▁на', ',', '.', '▁—', '▁код', '▁модель', '▁данные', '▁с'];
 
   const rawCandSource =
     realCandidates && realCandidates.length > 0
@@ -303,7 +307,9 @@ export function buildTokenStepTrace(opts: {
     seqTokens.map((tok, ti) => {
       const isLast = ti === seqLen - 1;
       const nextDisp = isLast ? chosenDisp : (seqTokens[ti + 1]?.display || chosenDisp);
-      const earlyAlts = ['▁и', '▁в', '▁на', '▁это', '▁—', '▁для', '▁с', '▁ток'];
+      const earlyAlts = isEn()
+        ? ['▁the', '▁in', '▁of', '▁to', '▁—', '▁for', '▁and', '▁tok']
+        : ['▁и', '▁в', '▁на', '▁это', '▁—', '▁для', '▁с', '▁ток'];
       const disp =
         prog >= 0.45 || pseudoRand(sSeed + ti * 17) < prog + 0.2
           ? nextDisp
@@ -803,8 +809,10 @@ export function buildDemoModelInfo(overrides?: Partial<DKNeuroConfig> & {
     d_ff: overrides?.d_ff || 1536,
     dropout: 0,
     aux_loss_coef: 0.01,
-    default_system_prompt:
+    default_system_prompt: tr(
       'Вы работаете в DK NEURO (веб-версия без весов на сервере). Подключите локальный .gguf, Ollama или DK NEURO Local Bridge через кнопку «🔌 Подключить веса».',
+      'Running DK NEURO (zero-weight web edition). Connect a local .gguf, Ollama, or DK NEURO Local Bridge via "🔌 Connect Weights".',
+    ),
   };
 
   const sampleLoss = Array.from({ length: 30 }, (_, i) => {
@@ -813,6 +821,7 @@ export function buildDemoModelInfo(overrides?: Partial<DKNeuroConfig> & {
     return { step, ce_loss: ce, aux_loss: 0.018, perplexity: Number(Math.exp(ce).toFixed(2)) };
   });
 
+  const kb = getFallbackKnowledge();
   return {
     model_config: cfg,
     params: {
@@ -831,10 +840,10 @@ export function buildDemoModelInfo(overrides?: Partial<DKNeuroConfig> & {
     loss_history: sampleLoss,
     has_base_checkpoint: false,
     dataset_size: 240,
-    suggested_prompts: FALLBACK_KNOWLEDGE.suggested_prompts,
+    suggested_prompts: kb.suggested_prompts,
     knowledge: {
-      components: FALLBACK_KNOWLEDGE.components,
-      faults: FALLBACK_KNOWLEDGE.faults,
+      components: kb.components,
+      faults: kb.faults,
     },
   };
 }
@@ -954,8 +963,23 @@ fn main() {
 export function createVirtualSandboxSession(template: SandboxRuntime): SandboxSessionResponse {
   const id = `browser-sb-${Date.now().toString(36)}`;
   const tpl = STARTER_TEMPLATES[template] || STARTER_TEMPLATES.web;
+  const content = isEn()
+    ? tpl.content
+        .replace('Three.js Sandbox (работает прямо в браузере!) — вращайте сцену мышью', 'Three.js Sandbox (running right in your browser!) — drag to orbit')
+        .replace('Three.js браузерная песочница запущена · r', 'Three.js browser sandbox started · r')
+        .replace('// JavaScript-песочница прямо в браузере (поддерживается console.log и assert)', '// In-browser JavaScript sandbox (supports console.log & assert)')
+        .replace("'Вход:  '", "'Input: '")
+        .replace("'Выход: '", "'Output:'")
+        .replace('✓ assert-тест пройден!', '✓ assert test passed!')
+        .replace('# Для запуска Python + numpy + matplotlib подключите DK NEURO Local Bridge', '# To run Python + numpy + matplotlib, connect DK NEURO Local Bridge')
+        .replace('# («🔌 Подключить веса» → «⚡ Локальный GPU» → http://127.0.0.1:8000)', '# ("🔌 Connect Weights" → "⚡ Local GPU" → http://127.0.0.1:8000)')
+        .replace('# Или переключите вкладку выше на «HTML / Three.js» / «Node.js» — они работают прямо в браузере!', '# Or switch above to "HTML / Three.js" / "Node.js" — both run right in the browser!')
+        .replace('Сумма квадратов 1..10:', 'Sum of squares 1..10:')
+        .replace('// Нативная компиляция Rust (rustc -O + #[cfg(test)]) требует локальный мост DK NEURO Local Bridge', '// Native Rust compilation (rustc -O + #[cfg(test)]) requires DK NEURO Local Bridge')
+        .replace('// («🔌 Подключить веса» → «📦 Дополнения» → установите rustup/rustc и server.py).', '// ("🔌 Connect Weights" → "📦 Add-ons" → install rustup/rustc & server.py).')
+    : tpl.content;
   const files: SandboxFileInfo[] = [
-    { path: tpl.entry, size: tpl.content.length, is_binary: false, content: tpl.content },
+    { path: tpl.entry, size: content.length, is_binary: false, content },
   ];
   virtualSessions.set(id, files);
   return {
@@ -1089,8 +1113,14 @@ export async function runVirtualSandbox(
   onEvent({ type: 'start', runtime, entry });
   const msg =
     runtime === 'rust'
-      ? '⚠️ Нативная компиляция Rust (rustc -O + #[cfg(test)]) невозможна в чистом браузере.\nОткройте «🔌 Подключить веса» → «⚡ Локальный GPU» и подключите DK NEURO Local Bridge (http://127.0.0.1:8000) с установленным rustc.\n💡 В браузере без установки работают «HTML / Three.js» и «Node.js» (JS Worker).\n'
-      : '⚠️ Выполнение Python 3 (numpy / matplotlib / pillow) требует DK NEURO Local Bridge.\nОткройте «🔌 Подключить веса» → «⚡ Локальный GPU» (http://127.0.0.1:8000).\n💡 Прямо в браузере без бэкенда уже работают «HTML / Three.js» и «Node.js» (JS Worker).\n';
+      ? tr(
+          '⚠️ Нативная компиляция Rust (rustc -O + #[cfg(test)]) невозможна в чистом браузере.\nОткройте «🔌 Подключить веса» → «⚡ Локальный GPU» и подключите DK NEURO Local Bridge (http://127.0.0.1:8000) с установленным rustc.\n💡 В браузере без установки работают «HTML / Three.js» и «Node.js» (JS Worker).\n',
+          '⚠️ Native Rust compilation (rustc -O + #[cfg(test)]) is not available in pure browser mode.\nOpen "🔌 Connect Weights" → "⚡ Local GPU" and connect DK NEURO Local Bridge (http://127.0.0.1:8000) with rustc installed.\n💡 "HTML / Three.js" and "Node.js" (JS Worker) run natively in the browser with zero setup.\n',
+        )
+      : tr(
+          '⚠️ Выполнение Python 3 (numpy / matplotlib / pillow) требует DK NEURO Local Bridge.\nОткройте «🔌 Подключить веса» → «⚡ Локальный GPU» (http://127.0.0.1:8000).\n💡 Прямо в браузере без бэкенда уже работают «HTML / Three.js» и «Node.js» (JS Worker).\n',
+          '⚠️ Running Python 3 (numpy / matplotlib / pillow) requires DK NEURO Local Bridge.\nOpen "🔌 Connect Weights" → "⚡ Local GPU" (http://127.0.0.1:8000).\n💡 "HTML / Three.js" and "Node.js" (JS Worker) already run in-browser without a backend.\n',
+        );
   onEvent({ type: 'stderr', text: msg });
   onEvent({ type: 'done', exit_code: 2, duration_ms: Math.round(performance.now() - t0), artifacts: [] });
 }
