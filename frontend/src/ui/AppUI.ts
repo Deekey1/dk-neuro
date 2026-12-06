@@ -3024,7 +3024,9 @@ export class AppUI {
                 : 'QWEN1.5-MoE'
               : this.info.active_profile === 'ultra'
                 ? 'ULTRA'
-                : 'BASE';
+                : this.info.active_profile === 'demo'
+                  ? 'ДЕМО · 0 МБ (БЕЗ ВЕСОВ)'
+                  : 'BASE';
 
     const qStat = this.info.qwen_status;
     const inkStat = this.info.inkling_status;
